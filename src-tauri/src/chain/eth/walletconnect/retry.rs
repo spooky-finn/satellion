@@ -104,14 +104,21 @@ impl TransactionIntent {
         let hash = hash.to_string();
         diesel::insert_into(journal::walletconnect_broadcasts)
             .values((
-                journal::hash.eq(&hash), journal::chain.eq(i64::from(self.chain)),
-                journal::sender.eq(self.sender.to_string()), journal::intent.eq(self.digest.to_string()),
+                journal::hash.eq(&hash),
+                journal::chain.eq(i64::from(self.chain)),
+                journal::sender.eq(self.sender.to_string()),
+                journal::intent.eq(self.digest.to_string()),
                 journal::nonce.eq(nonce.to_string()),
             ))
             .on_conflict((journal::sender, journal::chain, journal::intent))
             .do_update()
-            .set((journal::hash.eq(&hash), journal::nonce.eq(nonce.to_string()),
-                  journal::accepted.eq(journal::accepted.and(journal::hash.eq(&hash))), journal::published.eq(false)))
+            .set((
+                journal::hash.eq(&hash),
+                journal::nonce.eq(nonce.to_string()),
+                // Keep acceptance only when a retry produced the identical signed hash.
+                journal::accepted.eq(journal::accepted.and(journal::hash.eq(&hash))),
+                journal::published.eq(false),
+            ))
             .execute(&mut conn)
             .map_err(|_| "Cannot record transaction recovery metadata. The wallet stopped before broadcasting.")?;
         Ok(())
