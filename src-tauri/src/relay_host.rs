@@ -36,6 +36,7 @@ pub enum RelayMessage {
     Error { id: u64 },
     Proposal { event: Value },
     Request { event: Value, expiry: u64 },
+    InvalidRequest { topic: String, id: u64, expiry: u64 },
     SessionEnded { topic: String },
     ProposalExpired { id: u64 },
 }

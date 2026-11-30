@@ -35,6 +35,12 @@ interface Handlers {
     event: WalletKitTypes.SessionRequest,
     expiry: number,
   ): void
+  invalid_request(
+    relay: WalletConnectRelay,
+    topic: string,
+    id: number,
+    expiry: number,
+  ): void
   session_ended(relay: WalletConnectRelay, topic: string): void
   proposal_expired(relay: WalletConnectRelay, id: number): void
 }
@@ -137,6 +143,14 @@ export function create_relay(
       case 'proposal':
         if (valid_proposal(msg.event)) handlers.proposal(relay, msg.event)
         return
+      case 'invalid_request':
+        if (
+          sessions.has(msg.topic) &&
+          Number.isSafeInteger(msg.id) &&
+          Number.isSafeInteger(msg.expiry)
+        )
+          handlers.invalid_request(relay, msg.topic, msg.id, msg.expiry)
+        return
       case 'request':
         if (!valid_request(msg.event) || !Number.isSafeInteger(msg.expiry))
           return
@@ -145,6 +159,13 @@ export function create_relay(
             msg.event.params.request.params,
           )
         } catch {
+          if (sessions.has(msg.event.topic))
+            handlers.invalid_request(
+              relay,
+              msg.event.topic,
+              msg.event.id,
+              msg.expiry,
+            )
           return
         }
         handlers.request(relay, msg.event, msg.expiry)

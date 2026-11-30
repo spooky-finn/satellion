@@ -19,8 +19,8 @@ async function handle(cmd: RelayCommand) {
       proposal: (_, event) => {
         void post({ type: 'proposal', event }).catch(() => {})
       },
-      request: (relay, event, expiry) => {
-        void forward_request(relay, event, expiry, post).catch(() => {})
+      request: (_, event, expiry) => {
+        void forward_request(event, expiry, post).catch(() => {})
       },
       session_ended: (_, topic) => {
         void post({ type: 'session_ended', topic }).catch(() => {})

@@ -30,6 +30,7 @@ export type RelayMessage =
   | { type: 'approved'; id: number; session: RelaySession }
   | { type: 'proposal'; event: WalletKitTypes.SessionProposal }
   | { type: 'request'; event: WalletKitTypes.SessionRequest; expiry: number }
+  | { type: 'invalid_request'; topic: string; id: number; expiry: number }
   | { type: 'session_ended'; topic: string }
   | { type: 'proposal_expired'; id: number }
 
@@ -170,43 +171,41 @@ export function decode_params(v: unknown, depth = 0): unknown {
   throw new Error('Invalid WalletConnect payload.')
 }
 
-/** Settle requests the wallet cannot display so WalletKit can advance its queue. */
+/** Route unreadable requests to the same response queue as wallet rejections. */
 export async function forward_request(
-  relay: Pick<IWalletKit, 'respondSessionRequest'>,
   event: WalletKitTypes.SessionRequest,
   expiry: number,
   post: (message: RelayMessage) => Promise<boolean>,
 ) {
-  if (valid_request(event) && Number.isSafeInteger(expiry)) {
-    const { request } = event.params
-    let params: unknown
+  if (
+    !topic(event.topic) ||
+    !Number.isSafeInteger(event.id) ||
+    !Number.isSafeInteger(expiry)
+  )
+    return
+  if (valid_request(event)) {
     try {
-      params = encode_params(request.params ?? [])
+      const { request } = event.params
+      const params = encode_params(request.params ?? [])
+      if (
+        await post({
+          type: 'request',
+          expiry,
+          event: {
+            ...event,
+            params: { ...event.params, request: { ...request, params } },
+          },
+        })
+      )
+        return
     } catch {
-      // Unsupported values cannot be reviewed through the JSON IPC channel.
+      // Encoding or IPC failed. Only the original identifiers are needed to reject it.
     }
-    if (
-      params !== undefined &&
-      (await post({
-        type: 'request',
-        expiry,
-        event: {
-          ...event,
-          params: { ...event.params, request: { ...request, params } },
-        },
-      }))
-    )
-      return
   }
-  await relay.respondSessionRequest({
+  await post({
+    type: 'invalid_request',
     topic: event.topic,
-    response: {
-      id: event.id,
-      jsonrpc: '2.0',
-      error: {
-        code: -32602,
-        message: 'Invalid or oversized request parameters',
-      },
-    },
+    id: event.id,
+    expiry,
   })
 }

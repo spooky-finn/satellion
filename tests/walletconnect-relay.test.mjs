@@ -240,23 +240,21 @@ test('Tor transition waits for teardown, prevents a fresh pairing, and fails clo
   assert.deepEqual(closes, [false, false])
 })
 
-test('an unreviewable request gets a terminal error and the next request reaches the wallet', async () => {
+test('unreviewable requests reach the wallet response queue with only their session and request IDs', async () => {
   const { forward_request } = await import('../src/routes/ethereum/walletconnect/relay-wire.ts')
   const topic = 'ab'.repeat(32)
-  const forwarded = []
-  const rejected = []
+  const messages = []
   const expiry = 2_000_000_000
-  const deliver = async message => {
-    // Native IPC rejected the first message at its size limit.
-    if (message.event.id === 1) return false
-    forwarded.push(message.event.id)
+  const post = async message => {
+    if (message.type === 'request' && message.event.id === 1) return false
+    if (message.type === 'request' && message.event.id === 2) throw new Error('IPC encoding failed')
+    messages.push(message)
     return true
   }
-  const relay = { respondSessionRequest: async response => rejected.push(response) }
-  for (const [id, params] of [[1, []], [2, [2n ** 300n]], [3, ['hello']]]) {
-    await forward_request(relay, { topic, id, params: { chainId: 'eip155:1', request: { method: 'personal_sign', params } } }, expiry, deliver)
+  for (const [id, params] of [[1, []], [2, []], [3, [2n ** 300n]], [4, ['hello']]]) {
+    await forward_request({ topic, id, params: { chainId: 'eip155:1', request: { method: 'personal_sign', params } } }, expiry, post)
   }
-  assert.deepEqual(forwarded, [3])
-  assert.deepEqual(rejected.map(({topic: t, response: {id, error}}) => [t, id, error.code]),
-    [[topic, 1, -32602], [topic, 2, -32602]])
+  assert.deepEqual(messages.slice(0, 3), [1, 2, 3].map(id => ({type: 'invalid_request', topic, id, expiry})))
+  assert.equal(messages[3].type, 'request')
+  assert.equal(messages[3].event.id, 4)
 })

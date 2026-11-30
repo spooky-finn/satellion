@@ -189,6 +189,18 @@ export class WalletConnectVM {
       request: (relay, event, expiry) => {
         if (relay === this.client) void this.on_request(relay, event, expiry)
       },
+      invalid_request: (relay, topic, id, expiry) => {
+        if (relay === this.client)
+          void this.respond_error(
+            relay,
+            { topic, id },
+            {
+              code: -32602,
+              message: 'Invalid or oversized request parameters',
+            },
+            expiry,
+          )
+      },
       session_ended: (relay, topic) => {
         if (relay === this.client) void this.remove_session(relay, topic)
       },
@@ -686,7 +698,7 @@ export class WalletConnectVM {
 
   private async deliver(
     client: WalletConnectRelay,
-    { topic, id }: RequestEvent,
+    { topic, id }: Pick<RequestEvent, 'topic' | 'id'>,
     body: { result: string | null } | { error: RpcError },
     expires_at: number,
     handle?: string,
@@ -740,7 +752,7 @@ export class WalletConnectVM {
 
   private async respond_error(
     client: WalletConnectRelay,
-    event: RequestEvent,
+    event: Pick<RequestEvent, 'topic' | 'id'>,
     error: RpcError,
     expires_at?: number,
     handle?: string,
