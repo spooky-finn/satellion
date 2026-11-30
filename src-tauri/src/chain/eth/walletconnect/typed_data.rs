@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy::primitives::{Address, B256, U256, hex};
 use alloy_dyn_abi::eip712::TypedData;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::native_approval::visible_text;
 
@@ -192,12 +192,72 @@ fn validate_domain(schema: &Schema) -> Result<(), String> {
     Ok(())
 }
 
+// serde_json::Number uses f64 for integer literals outside i64/u64. Read the
+// original tokens for declared integer fields so Alloy gets the same decimal
+// string as it does for an SDK bigint, including inside arrays and structs.
+fn restore_integer_literals(
+    value: &mut Value,
+    source: &RawValue,
+    kind: &str,
+    types: &BTreeMap<String, Vec<Field>>,
+) -> Result<(), String> {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    const INVALID: &str = "Invalid EIP-712 integer literal";
+    match value {
+        Value::Number(number) => {
+            if number.as_u64().is_some_and(|n| n <= MAX_SAFE_INTEGER)
+                || number
+                    .as_i64()
+                    .is_some_and(|n| n.unsigned_abs() <= MAX_SAFE_INTEGER)
+            {
+                return Ok(());
+            }
+            let token = source.get();
+            if !(atomic(kind) && (kind.starts_with("int") || kind.starts_with("uint")))
+                || !token
+                    .strip_prefix('-')
+                    .unwrap_or(token)
+                    .bytes()
+                    .all(|c| c.is_ascii_digit())
+            {
+                return Err(INVALID.into());
+            }
+            *value = Value::String(token.into());
+        }
+        Value::Array(items) => {
+            if let Some((element, _)) = array(kind) {
+                let tokens: Vec<&RawValue> =
+                    serde_json::from_str(source.get()).map_err(|_| INVALID)?;
+                for (item, token) in items.iter_mut().zip(tokens) {
+                    restore_integer_literals(item, token, element, types)?;
+                }
+            }
+        }
+        Value::Object(values) => {
+            if let Some(fields) = types.get(kind) {
+                let tokens: BTreeMap<String, &RawValue> =
+                    serde_json::from_str(source.get()).map_err(|_| INVALID)?;
+                for field in fields {
+                    if let (Some(item), Some(token)) =
+                        (values.get_mut(&field.name), tokens.get(&field.name))
+                    {
+                        restore_integer_literals(item, token, &field.kind, types)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(super) fn review_typed_data(
     payload: &Value,
     chain: u32,
     review: &mut WalletConnectReview,
 ) -> Result<B256, String> {
-    let payload = match payload.as_str() {
+    let text = payload.as_str();
+    let mut payload = match text {
         Some(json) => {
             serde_json::from_str::<Value>(json).map_err(|_| "Invalid EIP-712 typed data")?
         }
@@ -206,7 +266,7 @@ pub(super) fn review_typed_data(
     if !payload.is_object() {
         return Err("Expected an EIP-712 object".into());
     }
-    let schema: Schema =
+    let mut schema: Schema =
         serde_json::from_value(payload.clone()).map_err(|_| "Invalid EIP-712 schema")?;
     if schema.types.len() > 32
         || atomic(&schema.primary_type)
@@ -225,6 +285,21 @@ pub(super) fn review_typed_data(
         &mut schema_budget,
         0,
     )?;
+    if let Some(text) = text {
+        #[derive(Deserialize)]
+        struct RawMessage<'a> {
+            #[serde(borrow)]
+            message: &'a RawValue,
+        }
+        let raw: RawMessage = serde_json::from_str(text).map_err(|_| "Invalid EIP-712 message")?;
+        restore_integer_literals(
+            &mut schema.message,
+            raw.message,
+            &schema.primary_type,
+            &schema.types,
+        )?;
+        payload["message"] = schema.message.clone();
+    }
     let mut message_budget = MAX_EXPANDED_FIELDS;
     validate_value(
         &schema.message,
@@ -474,6 +549,36 @@ mod tests {
             hash,
             review_typed_data(&json!(payload.to_string()), 1, &mut review()).unwrap()
         );
+    }
+
+    #[test]
+    fn raw_large_integer_literals_keep_exact_display_and_digest() {
+        let large = ((U256::from(1) << 200_usize) + U256::from(3)).to_string();
+        let document = json!({
+            "types": {
+                "Item": [{"name": "quantity", "type":"uint256"}],
+                "Batch": [{"name": "items", "type": "Item[]"}, {"name":"memo", "type":"string"}]
+            },
+            "primaryType": "Batch", "domain":{"chainId":1},
+            "message": {"items":[{"quantity": &large}],"memo":"leave digits in text untouched"}
+        });
+        let raw = document
+            .to_string()
+            .replace(&format!("\"{large}\""), &large);
+        let mut expected = review();
+        let digest = review_typed_data(&document, 1, &mut expected).unwrap();
+        let mut from_text = review();
+        assert_eq!(
+            review_typed_data(&Value::String(raw.clone()), 1, &mut from_text).unwrap(),
+            digest
+        );
+        assert_eq!(from_text.details, expected.details);
+        let numeric_memo = raw.replace("\"leave digits in text untouched\"", &large);
+        assert!(review_typed_data(&Value::String(numeric_memo), 1, &mut review()).is_err());
+        for non_integer in ["1.5", "1e20"] {
+            let ambiguous = raw.replace(&large, non_integer);
+            assert!(review_typed_data(&Value::String(ambiguous), 1, &mut review()).is_err());
+        }
     }
 
     #[test]
