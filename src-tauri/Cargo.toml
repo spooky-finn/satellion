@@ -13,7 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = ["isolation"] }
 
 [dependencies]
-tauri = { version = "2.11", features = ["isolation"] }
+tauri = { version = "2.11.6", features = ["isolation"] }
 tauri-plugin-opener = "2.5.3"
 # Tauri uses gtk-sys 0.18. The rfd 0.18 GTK 3 backend requires gtk-sys 0.19.
 rfd = { version = "=0.17.2", default-features = false, features = ["gtk3"] }
@@ -81,7 +81,7 @@ core-foundation-sys = "0.8"
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext", "LAError", "block2"] }
 
 [dev-dependencies]
-tauri = { version = "2.11", features = ["test"] }
+tauri = { version = "2.11.6", features = ["test"] }
 alloy-node-bindings = "1.8.3"
 corepc-client = "0.10.0"
 corepc-node = "0.10.1"
