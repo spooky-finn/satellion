@@ -75,6 +75,7 @@ pub fn handlers() -> tauri_specta::Builder {
                 eth::walletconnect::walletconnect_prepare,
                 eth::walletconnect::walletconnect_reject,
                 eth::walletconnect::walletconnect_approve,
+                eth::walletconnect::walletconnect_publication,
             ])
             .export(lang, "../src/bindings/eth.ts")
             .expect("Failed to export TypeScript bindings");
@@ -132,5 +133,6 @@ pub fn handlers() -> tauri_specta::Builder {
         eth::walletconnect::walletconnect_prepare,
         eth::walletconnect::walletconnect_reject,
         eth::walletconnect::walletconnect_approve,
+        eth::walletconnect::walletconnect_publication,
     ])
 }

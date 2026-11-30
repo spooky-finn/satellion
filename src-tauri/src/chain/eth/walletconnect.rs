@@ -5,6 +5,7 @@ use tokio::sync::Mutex;
 use crate::{
     chain_trait::SecureKey,
     config::Config,
+    db::Pool,
     native_approval,
     session::{SK, Session},
     utils,
@@ -75,10 +76,11 @@ pub async fn walletconnect_disconnect(topic: String, sk: State<'_, SK>) -> Resul
 #[tauri::command]
 pub async fn walletconnect_prepare(
     request: WalletConnectRequest,
+    db: State<'_, Pool>,
     config: State<'_, Mutex<Config>>,
     sk: State<'_, SK>,
 ) -> Result<WalletConnectReview, String> {
-    request::prepare_request(&request, &config, &sk).await
+    request::prepare_request(&request, &config, &sk, &db).await
 }
 
 #[specta::specta]
@@ -128,6 +130,32 @@ pub async fn walletconnect_approve(
         Ok(true)
     })
     .await
+}
+
+/// Check the original native grant before publishing a sensitive response.
+#[specta::specta]
+#[tauri::command]
+pub async fn walletconnect_publication(
+    topic: String,
+    id: String,
+    handle: String,
+    published: bool,
+    config: State<'_, Mutex<Config>>,
+    sk: State<'_, SK>,
+    db: State<'_, Pool>,
+) -> Result<(), String> {
+    let config = config.lock().await;
+    WalletConnectConfig::enabled(&config)?;
+    let mut sk = sk.lock().await;
+    let session = sk.unexpired_session()?;
+    let address = active_address(session)?;
+    let hash = session
+        .walletconnect
+        .publication(&topic, &id, &handle, address, now())?;
+    if published && let Some(hash) = hash {
+        retry::published(&db, address, hash)?;
+    }
+    Ok(())
 }
 
 fn now() -> u32 {

@@ -18,3 +18,15 @@ diesel::table! {
         confirmed_at -> Nullable<BigInt>,
     }
 }
+
+diesel::table! {
+    walletconnect_broadcasts (hash) {
+        hash -> Text,
+        chain -> BigInt,
+        sender -> Text,
+        intent -> Text,
+        nonce -> Text,
+        accepted -> Bool,
+        published -> Bool,
+    }
+}

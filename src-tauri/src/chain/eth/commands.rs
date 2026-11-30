@@ -277,7 +277,7 @@ pub(super) async fn submit_transfer(
             })?;
             Ok((builder.provider().clone(), signed, context))
         },
-        |_| {},
+        |_| Ok(()),
     )
     .await
     .map_err(|error| error.to_string())

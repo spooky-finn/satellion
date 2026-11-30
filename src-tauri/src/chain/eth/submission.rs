@@ -62,7 +62,7 @@ pub(super) async fn submit_transaction<T>(
     access: &SessionAccess,
     request: Option<(&CancellationToken, Instant)>,
     sign: impl Future<Output = Result<(DynProvider, TxEnvelope, T), String>>,
-    on_uncertain: impl FnOnce(B256),
+    before_broadcast: impl FnOnce(&TxEnvelope) -> Result<(), String>,
 ) -> Result<(B256, T), SubmissionError> {
     let _submission = tokio::select! {
         biased;
@@ -75,6 +75,7 @@ pub(super) async fn submit_transaction<T>(
         result = sign => result.map_err(SubmissionError::Failed)?,
     };
     let hash = *signed.tx_hash();
+    before_broadcast(&signed).map_err(SubmissionError::Failed)?;
     let broadcast = tokio::select! {
         biased;
         reason = revoked(access, request) => Err(reason.after_signing(hash)),
@@ -82,10 +83,7 @@ pub(super) async fn submit_transaction<T>(
     };
     match broadcast {
         Ok(hash) => Ok((hash, context)),
-        Err(message) => {
-            on_uncertain(hash);
-            Err(SubmissionError::Uncertain { hash, message })
-        }
+        Err(message) => Err(SubmissionError::Uncertain { hash, message }),
     }
 }
 
@@ -187,9 +185,10 @@ mod tests {
                 grant.cancel();
                 Ok((provider, signed, ()))
             },
-            |hash| {
+            |tx| {
                 assert!(SUBMISSION.try_lock().is_err());
-                remembered = Some(hash);
+                remembered = Some(*tx.tx_hash());
+                Ok(())
             },
         )
         .await

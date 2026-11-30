@@ -1,5 +1,5 @@
 use alloy::{
-    consensus::{SignableTransaction, TxEnvelope},
+    consensus::{SignableTransaction, Transaction, TxEnvelope},
     network::TxSignerSync,
     primitives::{B256, hex},
     providers::Provider,
@@ -63,7 +63,14 @@ pub(super) async fn approve_request(
         Err(error) => Err(error),
     };
     if let Ok(session) = sk.lock().await.unexpired_session() {
-        session.walletconnect.finish_approval(&approval);
+        let hash = match &result {
+            Ok(
+                WalletConnectOutcome::Submitted { hash }
+                | WalletConnectOutcome::BroadcastUncertain { hash, .. },
+            ) => hash.parse().ok(),
+            _ => None,
+        };
+        session.walletconnect.finish_approval(&approval, hash);
     }
     if result.is_err() && approval.expires_at <= now() {
         return Ok(WalletConnectOutcome::Expired);
@@ -152,7 +159,7 @@ impl Approval {
             Some((&self.cancelled, deadline)),
             async {
                 self.ensure_active()?;
-                if transaction.previous_broadcast != transaction.intent.previous_broadcast() {
+                if transaction.previous_broadcast != transaction.intent.previous_broadcast()? {
                     return Err(
                         "A matching transaction may have been broadcast. Review a fresh request."
                             .into(),
@@ -184,9 +191,14 @@ impl Approval {
                 self.ensure_active()?;
                 Ok((provider, TxEnvelope::Eip1559(tx.into_signed(signature)), ()))
             },
-            |hash| transaction.intent.remember_broadcast(hash),
+            |signed| transaction.intent.record(*signed.tx_hash(), signed.nonce()),
         )
         .await?;
+        // The signed hash is already durable. A failed status update leaves a
+        // conservative recovery warning without concealing an accepted payment.
+        if let Err(error) = transaction.intent.accepted(hash) {
+            tracing::warn!("{error}");
+        }
         Ok(hash)
     }
 

@@ -11,9 +11,11 @@ use tokio::sync::Mutex;
 
 use super::{
     WalletConnectConfig, WalletConnectReview, active_address, effects, now,
-    retry::TransactionIntent, transaction_review, transactions, typed_data,
+    retry::{PreviousBroadcast, TransactionIntent},
+    state::Preparation,
+    transaction_review, transactions, typed_data,
 };
-use crate::{config::Config, eth::provider::checked_http_provider, session::SK};
+use crate::{config::Config, db::Pool, eth::provider::checked_http_provider, session::SK};
 
 pub(super) const METHODS: &[&str] = &[
     "eth_sendTransaction",
@@ -67,7 +69,7 @@ pub(super) enum Action {
 pub(super) struct PreparedTransaction {
     pub(super) tx: TransactionRequest,
     pub(super) intent: TransactionIntent,
-    pub(super) previous_broadcast: Option<B256>,
+    pub(super) previous_broadcast: Option<PreviousBroadcast>,
 }
 
 pub(super) struct PreparedRequest {
@@ -79,6 +81,7 @@ pub(super) async fn prepare_request(
     request: &WalletConnectRequest,
     config: &Mutex<Config>,
     sk: &SK,
+    db: &Pool,
 ) -> Result<WalletConnectReview, String> {
     let received_at = now();
     request.validate(received_at)?;
@@ -101,7 +104,7 @@ pub(super) async fn prepare_request(
         _ = access.cancelled() => Err("The wallet locked during request preparation".into()),
         _ = preparation.cancelled.cancelled() => return Err("WalletConnect request was cancelled during preparation".into()),
         _ = tokio::time::sleep(time_remaining(preparation.expires_at)) => Err("The WalletConnect request expired".into()),
-        result = prepare_action(request, &url, preparation.address, &preparation.chains, preparation.peer.sdk_reported_origin()) => result,
+        result = prepare_action(request, &url, &preparation, db) => result,
     };
     let config = config.lock().await;
     let settings = WalletConnectConfig::enabled(&config)?;
@@ -119,10 +122,10 @@ pub(super) async fn prepare_request(
 async fn prepare_action(
     request: &WalletConnectRequest,
     url: &str,
-    address: Address,
-    chains: &[u32],
-    sdk_origin: Option<&str>,
+    preparation: &Preparation,
+    db: &Pool,
 ) -> Result<PreparedRequest, String> {
+    let address = preparation.address;
     let params: Vec<Value> = serde_json::from_str(&request.params_json)
         .map_err(|_| "Invalid WalletConnect parameters")?;
     let mut review = WalletConnectReview::default();
@@ -176,14 +179,11 @@ async fn prepare_action(
             }
             review.value_eth = Some(format_ether(tx.value.unwrap_or_default()));
             review.fee_eth = Some(format_ether(fee));
-            let intent = TransactionIntent::new(request.chain, address, &tx)
+            let intent = TransactionIntent::new(db, request.chain, address, &tx)
                 .ok_or("Could not identify the prepared transaction")?;
-            let previous_broadcast = intent.previous_broadcast();
-            if let Some(hash) = previous_broadcast {
-                review.warn("A previous matching transaction may already have executed. Check its hash before sending again.");
-                review
-                    .fields
-                    .push(("Previous broadcast hash".into(), hash.to_string()));
+            let previous_broadcast = intent.previous_broadcast()?;
+            if let Some(previous) = &previous_broadcast {
+                previous.review(&mut review);
             }
             Action::Transaction(Box::new(PreparedTransaction {
                 tx,
@@ -198,7 +198,13 @@ async fn prepare_action(
                 .ok_or("Expected a hex-encoded message")?
                 .parse()
                 .map_err(|_| "Invalid hex-encoded message")?;
-            typed_data::review_message(&message, sdk_origin, address, request.chain, &mut review)?;
+            typed_data::review_message(
+                &message,
+                preparation.peer.sdk_reported_origin(),
+                address,
+                request.chain,
+                &mut review,
+            )?;
             Action::Message(message)
         }
         ("eth_signTypedData_v4", [from, payload]) => {
@@ -215,7 +221,7 @@ async fn prepare_action(
                 .and_then(Value::as_str)
                 .and_then(|id| id.strip_prefix("0x"))
                 .and_then(|id| u32::from_str_radix(id, 16).ok())
-                .filter(|id| chains.contains(id))
+                .filter(|id| preparation.chains.contains(id))
                 .ok_or("The requested network is outside the approved session")?;
             review.title = "Switch network".into();
             review.switch_chain = Some(id);

@@ -116,6 +116,14 @@ async walletconnectApprove(handle: string) : Promise<Result<WalletConnectOutcome
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async walletconnectPublication(topic: string, id: string, handle: string, published: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("walletconnect_publication", { topic, id, handle, published }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 

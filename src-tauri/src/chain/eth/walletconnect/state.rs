@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use serde::Deserialize;
 use specta::Type;
 use tokio_util::sync::CancellationToken;
@@ -124,12 +124,18 @@ impl Peer {
     }
 }
 
+struct GrantedRequest {
+    handle: String,
+    expires_at: u32,
+    broadcast_hash: Option<B256>,
+}
+
 struct Grant {
     expires_at: u32,
     address: Address,
     peer: Peer,
     chains: Vec<WalletConnectChainGrant>,
-    requests: HashMap<String, u32>,
+    requests: HashMap<String, GrantedRequest>,
     cancelled: CancellationToken,
 }
 
@@ -142,6 +148,7 @@ impl Drop for Grant {
 /// Distinguishes requests even when a dApp reuses a JSON-RPC ID after expiry.
 #[derive(Clone, PartialEq, Eq)]
 struct RequestKey {
+    id: String,
     topic: String,
     handle: String,
     instance: u128,
@@ -255,14 +262,22 @@ impl WalletConnectState {
         }
         let peer = grant.peer.for_request(request.verified_origin.as_deref())?;
 
-        grant.requests.retain(|_, expiry| *expiry > now);
+        grant.requests.retain(|_, request| request.expires_at > now);
         if grant.requests.len() >= MAX_REQUESTS_PER_GRANT
             || grant.requests.contains_key(&request.id)
         {
             return Err("Duplicate request or session request limit reached".into());
         }
-        grant.requests.insert(request.id.clone(), expires_at);
+        grant.requests.insert(
+            request.id.clone(),
+            GrantedRequest {
+                handle: request.handle.clone(),
+                expires_at,
+                broadcast_hash: None,
+            },
+        );
         let key = RequestKey {
+            id: request.id.clone(),
             topic: request.topic.clone(),
             handle: request.handle.clone(),
             instance: rand::random(),
@@ -381,7 +396,39 @@ impl WalletConnectState {
         }
     }
 
-    pub(super) fn finish_approval(&mut self, approval: &Approval) {
+    pub(super) fn finish_approval(&mut self, approval: &Approval, broadcast_hash: Option<B256>) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.key == approval.key)
+            && let Some(entry) = self
+                .grants
+                .get_mut(&approval.key.topic)
+                .and_then(|grant| grant.requests.get_mut(&approval.key.id))
+        {
+            entry.broadcast_hash = broadcast_hash;
+        }
         self.cancel_pending_if(|pending| pending.key == approval.key);
+    }
+
+    pub(super) fn publication(
+        &self,
+        topic: &str,
+        id: &str,
+        handle: &str,
+        address: Address,
+        now: u32,
+    ) -> Result<Option<B256>, String> {
+        self.grants
+            .get(topic)
+            .filter(|grant| {
+                grant.expires_at > now
+                    && grant.address == address
+                    && !grant.cancelled.is_cancelled()
+            })
+            .and_then(|grant| grant.requests.get(id))
+            .filter(|entry| entry.handle == handle && entry.expires_at > now)
+            .map(|entry| entry.broadcast_hash)
+            .ok_or_else(|| "WalletConnect request is outside the active wallet session".into())
     }
 }

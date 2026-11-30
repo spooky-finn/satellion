@@ -18,11 +18,13 @@ import {
   request_payload,
   verified_peer,
 } from '../walletconnect/protocol'
+import { WalletConnectResponses } from '../walletconnect/responses'
 import { open_relay, type WalletConnectRelay } from '../walletconnect/relay'
 
 type PendingRequest = Request & {
   kind: 'request'
   handle: string
+  fingerprint: string
   expires_at: number
   timer: ReturnType<typeof setTimeout>
 } & (
@@ -44,6 +46,8 @@ interface UncertainBroadcast {
   hash: string
 }
 
+const pending_response =
+  'The relay response is pending. The wallet will retry until this request expires.'
 const rejected = { code: 4001, message: 'User rejected the request' }
 const expired = { code: -32000, message: 'The dApp request expired.' }
 const connection_rejected = {
@@ -70,6 +74,7 @@ export class WalletConnectVM {
   private authorizing = $state.raw<Promise<void>>()
   private uncertain = $state.raw<UncertainBroadcast[]>([])
 
+  private responses = new WalletConnectResponses()
   private client?: WalletConnectRelay
   private context = new AbortController()
   private retiring?: WalletConnectRelay
@@ -384,18 +389,15 @@ export class WalletConnectVM {
         grant => grant.id === chain && grant.methods.includes(method),
       )
     ) {
-      await this.respond_error(client, event, {
-        code: 4100,
-        message: 'Request is outside the approved session',
-      })
-      return
-    }
-
-    if (this.pending) {
-      await this.respond_error(client, event, {
-        code: -32002,
-        message: 'Another request is awaiting review',
-      })
+      await this.respond_error(
+        client,
+        event,
+        {
+          code: 4100,
+          message: 'Request is outside the approved session',
+        },
+        expiry,
+      )
       return
     }
 
@@ -425,10 +427,43 @@ export class WalletConnectVM {
         expiry,
         handle,
       )
+      const digest = await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(
+          JSON.stringify([
+            payload.chain,
+            payload.method,
+            payload.verified_origin,
+            payload.params_json,
+          ]),
+        ),
+      )
+      const fingerprint = Array.from(new Uint8Array(digest)).join(',')
+      if (client !== this.client || !this.sessions.includes(app)) return
+      if (await this.responses.retry(event.topic, event.id, fingerprint)) return
+      if (
+        client !== this.client ||
+        same_request(event, this.active_request?.event)
+      )
+        return
+      if (this.pending) {
+        await this.respond_error(
+          client,
+          event,
+          {
+            code: -32002,
+            message: 'Another request is awaiting review',
+          },
+          expiry,
+        )
+        return
+      }
+
       preparing = {
         kind: 'request',
         ...request,
         phase: 'preparing',
+        fingerprint,
         handle,
         expires_at: payload.expires_at,
         timer: setTimeout(
@@ -455,10 +490,15 @@ export class WalletConnectVM {
         error instanceof Error
           ? error.message
           : 'The request could not be prepared.'
-      await this.respond_error(client, event, {
-        code: -32000,
-        message: 'Wallet could not prepare the request',
-      })
+      await this.respond_error(
+        client,
+        event,
+        {
+          code: -32000,
+          message: 'Wallet could not prepare the request',
+        },
+        expiry,
+      )
       if (preparing) this.finish_request(client, preparing.handle)
     }
   }
@@ -516,7 +556,7 @@ export class WalletConnectVM {
       if (!approved) {
         this.settle_request(request)
         await this.reject_native(handle)
-        await this.respond_error(client, event, rejected)
+        await this.respond_error(client, event, rejected, request.expires_at)
         return
       }
 
@@ -536,10 +576,15 @@ export class WalletConnectVM {
         ) {
           outcome = { kind: 'expired' }
         } else {
-          await this.respond_error(client, event, {
-            code: -32000,
-            message: 'Wallet could not complete the request',
-          })
+          await this.respond_error(
+            client,
+            event,
+            {
+              code: -32000,
+              message: 'Wallet could not complete the request',
+            },
+            request.expires_at,
+          )
           throw error
         }
       }
@@ -552,13 +597,18 @@ export class WalletConnectVM {
           ),
         ].slice(0, 16)
       }
-      if (client !== this.client) return
+      if (
+        client !== this.client ||
+        address !== this.address ||
+        !this.sessions.some(session => session.topic === event.topic)
+      )
+        return
       this.settle_request(request)
       this.error = ''
 
       switch (outcome.kind) {
         case 'rejected':
-          await this.respond_error(client, event, rejected)
+          await this.respond_error(client, event, rejected, request.expires_at)
           return
         case 'expired':
           this.error = expired.message
@@ -566,12 +616,19 @@ export class WalletConnectVM {
           return
         case 'broadcast_uncertain':
           this.error = outcome.message
-          await this.respond_error(client, event, {
-            code: -32000,
-            message:
-              'Transaction may have been broadcast. Check the hash before retrying.',
-            data: outcome.hash,
-          })
+          await this.respond_error(
+            client,
+            event,
+            {
+              code: -32000,
+              message:
+                'Transaction may have been broadcast. Check the hash before retrying.',
+              data: outcome.hash,
+            },
+            request.expires_at,
+            handle,
+            request.fingerprint,
+          )
           return
         case 'submitted':
           this.result = { hash: outcome.hash }
@@ -584,31 +641,36 @@ export class WalletConnectVM {
           : outcome.kind === 'signature'
             ? outcome.signature
             : null
-      await client.respondSessionRequest({
-        topic: event.topic,
-        response: { id: event.id, jsonrpc: '2.0', result },
-      })
-      if (client !== this.client) return
-
-      const session = this.sessions.find(
-        session => session.topic === event.topic,
+      await this.deliver(
+        client,
+        event,
+        { result },
+        request.expires_at,
+        handle,
+        request.fingerprint,
+        async () => {
+          const session = this.sessions.find(
+            session => session.topic === event.topic,
+          )
+          if (
+            outcome.kind === 'chain_switched' &&
+            session?.chains.some(
+              grant =>
+                grant.id === outcome.chain &&
+                grant.events.includes('chainChanged'),
+            )
+          ) {
+            await client.emitSessionEvent({
+              topic: event.topic,
+              chainId: `eip155:${outcome.chain}`,
+              event: {
+                name: 'chainChanged',
+                data: `0x${outcome.chain.toString(16)}`,
+              },
+            })
+          }
+        },
       )
-      if (
-        outcome.kind === 'chain_switched' &&
-        session?.chains.some(
-          grant =>
-            grant.id === outcome.chain && grant.events.includes('chainChanged'),
-        )
-      ) {
-        await client.emitSessionEvent({
-          topic: event.topic,
-          chainId: `eip155:${outcome.chain}`,
-          event: {
-            name: 'chainChanged',
-            data: `0x${outcome.chain.toString(16)}`,
-          },
-        })
-      }
     } catch (error) {
       if (client === this.client) {
         this.error = this.result
@@ -622,21 +684,95 @@ export class WalletConnectVM {
     }
   }
 
+  private async deliver(
+    client: WalletConnectRelay,
+    { topic, id }: RequestEvent,
+    body: { result: string | null } | { error: RpcError },
+    expires_at: number,
+    handle?: string,
+    fingerprint?: string,
+    after_publication?: () => Promise<void>,
+  ) {
+    const address = this.address
+    const response = { id, jsonrpc: '2.0' as const, ...body }
+    let acknowledged = false
+    await this.responses.send(id, {
+      topic,
+      expires_at,
+      fingerprint,
+      active: () =>
+        client === this.client &&
+        address === this.address &&
+        !!client.session(topic),
+      publish: async active => {
+        if (handle) {
+          await commands
+            .walletconnectPublication(topic, String(id), handle, false)
+            .then(unwrap_result)
+          if (!active()) return
+        }
+        await client.respondSessionRequest({ topic, response })
+        if (!active()) return
+        if (this.error === pending_response) this.error = ''
+        if (acknowledged) return
+        acknowledged = true
+        // WalletKit awaits relay publication for results. Its error-response
+        // path only queues publication, so it cannot acknowledge an error.
+        if (handle && 'result' in body && body.result !== null) {
+          await commands
+            .walletconnectPublication(topic, String(id), handle, true)
+            .then(unwrap_result)
+            .catch(() => {
+              if (active()) this.error = 'Could not record relay publication.'
+            })
+        }
+        if (active() && after_publication)
+          await after_publication().catch(() => {
+            if (active())
+              this.error = 'The relay could not publish the session event.'
+          })
+      },
+      delayed: () => {
+        this.error = pending_response
+      },
+    })
+  }
+
   private async respond_error(
     client: WalletConnectRelay,
     event: RequestEvent,
     error: RpcError,
+    expires_at?: number,
+    handle?: string,
+    fingerprint?: string,
   ) {
     if (client !== this.client) return
+    const deadline = Math.min(
+      expires_at ?? 0,
+      client.session(event.topic)?.expiry ?? 0,
+    )
+    if (
+      deadline * 1000 > Date.now() &&
+      deadline * 1000 <= Date.now() + 7 * 86_400_000
+    ) {
+      await this.deliver(
+        client,
+        event,
+        { error },
+        deadline,
+        handle,
+        fingerprint,
+      )
+      return
+    }
+    if (handle) return
+    // An expired or unknown request has no remaining redelivery window.
     await client
       .respondSessionRequest({
         topic: event.topic,
         response: { id: event.id, jsonrpc: '2.0', error },
       })
-      .catch(() => {
-        if (client === this.client && !this.error)
-          this.error = 'The relay could not deliver the response.'
-      })
+      .catch(() => {})
   }
 
   private async reject_native(handle: string) {
@@ -645,6 +781,7 @@ export class WalletConnectVM {
 
   private async remove_session(client: WalletConnectRelay, topic: string) {
     if (client === this.client) {
+      this.responses.clear(topic)
       this.sessions = this.sessions.filter(session => session.topic !== topic)
       const request = this.active_request
       if (request?.event.topic === topic) {
@@ -682,6 +819,7 @@ export class WalletConnectVM {
 
   reset(notify_dapps = true) {
     const client = this.client
+    this.responses.clear()
     this.context.abort()
     this.context = new AbortController()
     this.client = undefined

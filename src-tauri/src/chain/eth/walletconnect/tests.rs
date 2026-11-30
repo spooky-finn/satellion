@@ -31,6 +31,20 @@ use crate::{
 const TOKEN: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
 const SPENDER: Address = address!("2000000000000000000000000000000000000000");
 
+fn open_recovery_db(path: &str) -> crate::db::Pool {
+    use diesel::{SqliteConnection, r2d2::ConnectionManager};
+    use diesel_migrations::MigrationHarness;
+    let db = crate::db::Pool::builder()
+        .max_size(1)
+        .build(ConnectionManager::<SqliteConnection>::new(path))
+        .unwrap();
+    db.get()
+        .unwrap()
+        .run_pending_migrations(crate::db::MIGRATIONS)
+        .unwrap();
+    db
+}
+
 fn grant(topic: &str, address: Address, methods: &[&str]) -> WalletConnectGrant {
     grant_with_expiry(topic, address, methods, now() + 120)
 }
@@ -220,7 +234,7 @@ fn walletconnect_expired_approval_cannot_consume_reused_request_id() {
     prepare(&mut state, 240, 120, &new_handle);
     assert!(expired.cancelled.is_cancelled());
     assert!(!state.consume_confirmation(&expired));
-    state.finish_approval(&expired);
+    state.finish_approval(&expired, None);
     state.reject(&old_handle);
     assert!(
         state
@@ -291,7 +305,8 @@ async fn session_expiry_during_confirmation_prevents_signing_and_releases_capaci
     let sk = SessionKeeper::with_revocation(None, None, SessionRevocation::default());
     sk.lock().await.set(session);
     let config = Mutex::new(config);
-    prepare_request(&request, &config, &sk).await.unwrap();
+    let db = open_recovery_db(":memory:");
+    prepare_request(&request, &config, &sk, &db).await.unwrap();
     let result = approve_request(&request.handle, &config, &sk, async |_approval| {
         tokio::time::sleep(super::request::time_remaining(deadline)).await;
         Ok(true)
@@ -348,7 +363,7 @@ fn request_verification_requires_matching_sdk_origins_and_normalizes_default_por
             )
             .unwrap()
             .unwrap();
-        state.finish_approval(&approval);
+        state.finish_approval(&approval, None);
         assert_eq!(
             prepared_origin.as_deref(),
             approval.peer.sdk_reported_origin()
@@ -373,6 +388,13 @@ fn request_verification_requires_matching_sdk_origins_and_normalizes_default_por
 
 #[tokio::test]
 async fn approves_exact_contract_call_once_on_anvil() {
+    use diesel::connection::SimpleConnection;
+    let path = std::env::temp_dir().join(format!(
+        "satellion-recovery-{}.sqlite",
+        rand::random::<u128>()
+    ));
+    let open_db = || open_recovery_db(path.to_str().unwrap());
+    let db = open_db();
     let mut config = Config::default();
     let anvil = Anvil::new()
         .path(config.eth.anvil_bin())
@@ -442,9 +464,14 @@ async fn approves_exact_contract_call_once_on_anvil() {
         "expires_at": now() + 120,
     }))
     .unwrap();
-    let grant = grant(&topic, address, &["eth_sendTransaction", "personal_sign"]);
-    grant.validate(&WalletConnectConfig::from(&config)).unwrap();
-    session.walletconnect.authorize(grant, address).unwrap();
+    let session_grant = || grant(&topic, address, &["eth_sendTransaction", "personal_sign"]);
+    session_grant()
+        .validate(&WalletConnectConfig::from(&config))
+        .unwrap();
+    session
+        .walletconnect
+        .authorize(session_grant(), address)
+        .unwrap();
     let revocation = SessionRevocation::default();
     let sk = SessionKeeper::with_revocation(None, None, revocation.clone());
     let access = {
@@ -457,13 +484,13 @@ async fn approves_exact_contract_call_once_on_anvil() {
     let mut wrong_origin = request;
     wrong_origin.verified_origin = Some("https://unrelated.example".into());
     assert!(
-        prepare_request(&wrong_origin, &config, &sk)
+        prepare_request(&wrong_origin, &config, &sk, &db)
             .await
             .is_err_and(|error| error.contains("domain changed"))
     );
     let mut request = wrong_origin;
     request.verified_origin = Some("https://swap.example".into());
-    let review = prepare_request(&request, &config, &sk).await.unwrap();
+    let review = prepare_request(&request, &config, &sk, &db).await.unwrap();
     assert_eq!(review.spender, Some(SPENDER.to_string()));
     assert!(
         review
@@ -561,7 +588,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
         .unwrap()
     };
     assert!(
-        prepare_request(&contract_call("6", &calldata), &config, &sk)
+        prepare_request(&contract_call("6", &calldata), &config, &sk, &db)
             .await
             .is_err()
     );
@@ -571,7 +598,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
         .await
         .unwrap();
     assert!(
-        prepare_request(&contract_call("7", &calldata), &config, &sk)
+        prepare_request(&contract_call("7", &calldata), &config, &sk, &db)
             .await
             .is_err_and(|error| error.contains("RPC could not simulate"))
     );
@@ -581,7 +608,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
         .anvil_set_code(router, Bytes::from_static(&[0x34, 0x60, 0, 0x55, 0]))
         .await
         .unwrap();
-    let review = prepare_request(&contract_call("8", &Bytes::new()), &config, &sk)
+    let review = prepare_request(&contract_call("8", &Bytes::new()), &config, &sk, &db)
         .await
         .unwrap();
     assert_eq!(
@@ -593,7 +620,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
     assert_eq!(provider.get_balance(router).await.unwrap(), U256::ZERO);
 
     let call = contract_call("9", &calldata);
-    let review = prepare_request(&call, &config, &sk).await.unwrap();
+    let review = prepare_request(&call, &config, &sk, &db).await.unwrap();
     assert_eq!(review.details.as_deref(), Some("0xdeadbeef01"));
     assert_eq!(review.value_eth.as_deref(), Some("0.000000000000000007"));
     assert!(review.fee_eth.is_some());
@@ -630,19 +657,77 @@ async fn approves_exact_contract_call_once_on_anvil() {
         U256::from(7)
     );
 
-    let matching_tx = parse_transaction(
-        &json!({
-            "from": address, "to": router, "data": calldata, "value": "0x7"
-        }),
-        address,
-        1,
-    )
-    .unwrap();
-    let intent = super::retry::TransactionIntent::new(1, address, &matching_tx).unwrap();
-    intent.remember_broadcast(hash.parse().unwrap());
-    let review = prepare_request(&contract_call("10", &calldata), &config, &sk)
+    let native_hash = hash.parse().unwrap();
+    {
+        let mut sk = sk.lock().await;
+        let state = &sk.unexpired_session().unwrap().walletconnect;
+        assert_eq!(
+            state
+                .publication(&topic, &call.id, &call.handle, address, now())
+                .unwrap(),
+            Some(native_hash)
+        );
+        for (caller, handle, timestamp) in [
+            (SPENDER, call.handle.as_str(), now()),
+            (address, "wrong", now()),
+            (address, call.handle.as_str(), call.expires_at),
+        ] {
+            assert!(
+                state
+                    .publication(&topic, &call.id, handle, caller, timestamp)
+                    .is_err()
+            );
+        }
+    }
+
+    // Lose the relay and native grants before publication, then reopen the
+    // database like a new process. Only the account's payment history survives.
+    sk.lock().await.clear_walletconnect();
+    sk.lock()
+        .await
+        .unexpired_session()
+        .unwrap()
+        .walletconnect
+        .authorize(session_grant(), address)
+        .unwrap();
+    drop(db);
+    let db = open_db();
+    let review = prepare_request(&contract_call("10", &calldata), &config, &sk, &db)
         .await
         .unwrap();
+    assert!(
+        review
+            .fields
+            .contains(&("Previous RPC status".into(), "Accepted by RPC".into()))
+    );
+    assert!(review.fields.contains(&(
+        "Previous response".into(),
+        "Relay publication unconfirmed".into()
+    )));
+    let other = super::retry::TransactionIntent::new(
+        &db,
+        1,
+        SPENDER,
+        &parse_transaction(
+            &json!({
+                "from": SPENDER, "to": router, "data": calldata, "value": "0x7"
+            }),
+            SPENDER,
+            1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(other.previous_broadcast().unwrap().is_none());
+    assert!(
+        sk.lock()
+            .await
+            .unexpired_session()
+            .unwrap()
+            .walletconnect
+            .publication(&topic, &call.id, &call.handle, address, now())
+            .is_err()
+    );
     assert!(
         review
             .fields
@@ -661,6 +746,39 @@ async fn approves_exact_contract_call_once_on_anvil() {
         WalletConnectOutcome::Rejected,
     );
 
+    let repeat = contract_call("11", &calldata);
+    prepare_request(&repeat, &config, &sk, &db).await.unwrap();
+    let repeated = approve_request(&repeat.handle, &config, &sk, async |approval| {
+        assert!(approval.description().contains("Previous broadcast hash"));
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(repeated, WalletConnectOutcome::Submitted { .. }));
+    assert_eq!(provider.get_transaction_count(address).await.unwrap(), 4);
+
+    // The relay reports publication under the original native request handle.
+    let published_hash = sk
+        .lock()
+        .await
+        .unexpired_session()
+        .unwrap()
+        .walletconnect
+        .publication(&topic, &repeat.id, &repeat.handle, address, now())
+        .unwrap()
+        .unwrap();
+    super::retry::published(&db, address, published_hash).unwrap();
+    let blocked = contract_call("12", &calldata);
+    let review = prepare_request(&blocked, &config, &sk, &db).await.unwrap();
+    assert!(review.fields.contains(&(
+        "Previous response".into(),
+        "Published to relay; dApp receipt unknown".into()
+    )));
+    db.get().unwrap().batch_execute("CREATE TRIGGER reject_journal BEFORE INSERT ON walletconnect_broadcasts BEGIN SELECT RAISE(FAIL, 'simulated storage failure'); END;").unwrap();
+    let blocked = approve_request(&blocked.handle, &config, &sk, async |_| Ok(true)).await;
+    assert!(blocked.is_err_and(|message| message.contains("stopped before broadcasting")));
+    assert_eq!(provider.get_transaction_count(address).await.unwrap(), 4);
+
     let message_bytes = Bytes::from_static(b"WalletConnect approval test");
     let message = |id: &str| {
         serde_json::from_value(json!({
@@ -674,11 +792,15 @@ async fn approves_exact_contract_call_once_on_anvil() {
         }))
         .unwrap()
     };
-    prepare_request(&message("3"), &config, &sk).await.unwrap();
+    prepare_request(&message("3"), &config, &sk, &db)
+        .await
+        .unwrap();
     let rejected = approve_request(&"3".repeat(32), &config, &sk, async |_| Ok(false)).await;
     assert_eq!(rejected.unwrap(), WalletConnectOutcome::Rejected);
 
-    prepare_request(&message("4"), &config, &sk).await.unwrap();
+    prepare_request(&message("4"), &config, &sk, &db)
+        .await
+        .unwrap();
     let result = approve_request(&"4".repeat(32), &config, &sk, async |approval| {
         approval.ensure_active()?;
         Ok(true)
@@ -694,7 +816,9 @@ async fn approves_exact_contract_call_once_on_anvil() {
         address
     );
 
-    prepare_request(&message("5"), &config, &sk).await.unwrap();
+    prepare_request(&message("5"), &config, &sk, &db)
+        .await
+        .unwrap();
     let interrupted = approve_request(&"5".repeat(32), &config, &sk, async |approval| {
         revocation.revoke();
         assert!(approval.ensure_active().is_err());
@@ -702,4 +826,6 @@ async fn approves_exact_contract_call_once_on_anvil() {
     })
     .await;
     assert!(interrupted.is_err());
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }
