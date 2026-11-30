@@ -118,7 +118,12 @@ export function encode_params(v: unknown, depth = 0): unknown {
     Number.isFinite(v)
   )
     return v
-  if (typeof v === 'bigint') return ['bigint', v.toString()]
+  if (typeof v === 'bigint') {
+    const decimal = v.toString()
+    if (decimal.replace(/^-/, '').length > 80)
+      throw new Error('Integer exceeds the supported range.')
+    return ['bigint', decimal]
+  }
   if (Array.isArray(v))
     return ['array', v.map(item => encode_params(item, depth + 1))]
   if (object(v))
@@ -163,4 +168,45 @@ export function decode_params(v: unknown, depth = 0): unknown {
     }
   }
   throw new Error('Invalid WalletConnect payload.')
+}
+
+/** Settle requests the wallet cannot display so WalletKit can advance its queue. */
+export async function forward_request(
+  relay: Pick<IWalletKit, 'respondSessionRequest'>,
+  event: WalletKitTypes.SessionRequest,
+  expiry: number,
+  post: (message: RelayMessage) => Promise<boolean>,
+) {
+  if (valid_request(event) && Number.isSafeInteger(expiry)) {
+    const { request } = event.params
+    let params: unknown
+    try {
+      params = encode_params(request.params ?? [])
+    } catch {
+      // Unsupported values cannot be reviewed through the JSON IPC channel.
+    }
+    if (
+      params !== undefined &&
+      (await post({
+        type: 'request',
+        expiry,
+        event: {
+          ...event,
+          params: { ...event.params, request: { ...request, params } },
+        },
+      }))
+    )
+      return
+  }
+  await relay.respondSessionRequest({
+    topic: event.topic,
+    response: {
+      id: event.id,
+      jsonrpc: '2.0',
+      error: {
+        code: -32602,
+        message: 'Invalid or oversized request parameters',
+      },
+    },
+  })
 }

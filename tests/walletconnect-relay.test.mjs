@@ -239,3 +239,24 @@ test('Tor transition waits for teardown, prevents a fresh pairing, and fails clo
   assert.deepEqual(saved, [true])
   assert.deepEqual(closes, [false, false])
 })
+
+test('an unreviewable request gets a terminal error and the next request reaches the wallet', async () => {
+  const { forward_request } = await import('../src/routes/ethereum/walletconnect/relay-wire.ts')
+  const topic = 'ab'.repeat(32)
+  const forwarded = []
+  const rejected = []
+  const expiry = 2_000_000_000
+  const deliver = async message => {
+    // Native IPC rejected the first message at its size limit.
+    if (message.event.id === 1) return false
+    forwarded.push(message.event.id)
+    return true
+  }
+  const relay = { respondSessionRequest: async response => rejected.push(response) }
+  for (const [id, params] of [[1, []], [2, [2n ** 300n]], [3, ['hello']]]) {
+    await forward_request(relay, { topic, id, params: { chainId: 'eip155:1', request: { method: 'personal_sign', params } } }, expiry, deliver)
+  }
+  assert.deepEqual(forwarded, [3])
+  assert.deepEqual(rejected.map(({topic: t, response: {id, error}}) => [t, id, error.code]),
+    [[topic, 1, -32602], [topic, 2, -32602]])
+})

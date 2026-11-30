@@ -154,7 +154,7 @@ pub async fn walletconnect_host_message(
     webview: Webview,
     hosts: State<'_, RelayHost>,
     message: RelayMessage,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if matches!(message, RelayMessage::Ready) {
         return Err("Unexpected handshake".into());
     }
@@ -168,9 +168,15 @@ pub async fn walletconnect_host_message(
         .len()
         > 512 * 1024
     {
+        if matches!(message, RelayMessage::Request { .. }) {
+            return Ok(false);
+        }
         return Err("WalletConnect message exceeds size limit".into());
     }
-    host.wallet.send(message).map_err(|e| e.to_string())
+    host.wallet
+        .send(message)
+        .map(|()| true)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

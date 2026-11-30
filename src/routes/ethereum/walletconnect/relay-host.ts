@@ -3,11 +3,11 @@ import type { SdkRelay } from './relay-sdk'
 import {
   type RelayCommand,
   type RelayMessage,
-  encode_params,
+  forward_request,
 } from './relay-wire'
 
 const post = (message: RelayMessage) =>
-  invoke<void>('walletconnect_host_message', { message })
+  invoke<boolean>('walletconnect_host_message', { message })
 let sdk: SdkRelay | undefined
 
 async function handle(cmd: RelayCommand) {
@@ -19,30 +19,8 @@ async function handle(cmd: RelayCommand) {
       proposal: (_, event) => {
         void post({ type: 'proposal', event }).catch(() => {})
       },
-      request: (_, event, expiry) => {
-        const { request } = event.params
-        try {
-          const params = encode_params(request.params ?? [])
-          void post({
-            type: 'request',
-            expiry,
-            event: {
-              ...event,
-              params: { ...event.params, request: { ...request, params } },
-            },
-          }).catch(() => {})
-        } catch {
-          void sdk
-            ?.respondSessionRequest({
-              topic: event.topic,
-              response: {
-                id: event.id,
-                jsonrpc: '2.0',
-                error: { code: -32602, message: 'Invalid request parameters' },
-              },
-            })
-            .catch(() => {})
-        }
+      request: (relay, event, expiry) => {
+        void forward_request(relay, event, expiry, post).catch(() => {})
       },
       session_ended: (_, topic) => {
         void post({ type: 'session_ended', topic }).catch(() => {})
