@@ -44,19 +44,24 @@ export interface RpcError {
 const now = () => Math.floor(Date.now() / 1000)
 
 export async function pairing_topic(uri: string): Promise<string> {
-  const { parseUri } = await import('@walletconnect/utils')
-  const parsed = parseUri(uri)
+  const match = /^wc:([a-f0-9]{64})@2\?([^#]+)$/i.exec(uri)
+  const query = new URLSearchParams(match?.[2])
+  const expiry = query.get('expiryTimestamp')
   if (
-    !uri.startsWith('wc:') ||
-    parsed.version !== 2 ||
-    !/^[a-f0-9]{64}$/i.test(parsed.topic) ||
-    !/^[a-f0-9]{64}$/i.test(parsed.symKey) ||
-    parsed.relay.protocol !== 'irn' ||
-    (parsed.expiryTimestamp !== undefined && parsed.expiryTimestamp <= now())
+    !match ||
+    query.getAll('symKey').length !== 1 ||
+    !/^[a-f0-9]{64}$/i.test(query.get('symKey') ?? '') ||
+    query.getAll('relay-protocol').length !== 1 ||
+    query.get('relay-protocol') !== 'irn' ||
+    (expiry !== null &&
+      (query.getAll('expiryTimestamp').length !== 1 ||
+        !/^\d+$/.test(expiry) ||
+        !Number.isSafeInteger(Number(expiry)) ||
+        Number(expiry) <= now()))
   ) {
     throw new Error('Copy a fresh WalletConnect v2 link from the dApp QR code.')
   }
-  return parsed.topic
+  return match[1]
 }
 
 export function chain_number(id: string): number {

@@ -81,6 +81,7 @@ core-foundation-sys = "0.8"
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "LAContext", "LAError", "block2"] }
 
 [dev-dependencies]
+tauri = { version = "2.11", features = ["test"] }
 alloy-node-bindings = "1.8.3"
 corepc-client = "0.10.0"
 corepc-node = "0.10.1"

@@ -8,9 +8,11 @@ Satellion подключается к dApp как кошелёк WalletConnect v
 | --- | --- | --- |
 | Svelte WebView | Показывает подключение, разрешения по сетям и предпросмотр операции из Rust. Диалог управляет действиями пользователя, а отдельные компоненты отображают список подключений и детали запроса. | [Диалог](../../../../../src/routes/ethereum/view/WalletConnect.svelte), [подключения](../../../../../src/routes/ethereum/view/WalletConnectOverview.svelte), [предпросмотр](../../../../../src/routes/ethereum/view/WalletConnectReview.svelte) |
 | WalletConnectVM | Управляет состояниями подключения и рассмотрения запроса, вызывает Tauri IPC и привязывает ответ Rust к текущему запросу. | [WalletConnectVM](../../../../../src/routes/ethereum/view_model/walletconnect.svelte.ts) |
-| WalletKit и WalletConnect Core | Ведут pairing и relay-сессии. Ключи канала и состояние SDK хранятся в памяти WebView. | [Relay](../../../../../src/routes/ethereum/walletconnect/relay.ts), [разбор протокола](../../../../../src/routes/ethereum/walletconnect/protocol.ts) |
+| WalletKit и WalletConnect Core | Ведут pairing и relay-сессии. SDK работает в отдельном невидимом WebView с непостоянным хранилищем. Ключи relay хранятся в памяти этого контекста. | [Relay](../../../../../src/routes/ethereum/walletconnect/relay.ts), [разбор протокола](../../../../../src/routes/ethereum/walletconnect/protocol.ts) |
 | Rust | Команды Tauri принимают IPC-вызовы. Подготовка связывает проверенное действие с предпросмотром. Модуль подтверждения проверяет актуальность разрешения и исполняет действие после согласия пользователя. | [Команды](../walletconnect.rs), [подготовка](../walletconnect/request.rs), [подтверждение и исполнение](../walletconnect/approval.rs), [состояние запросов](../walletconnect/state.rs) |
 | Ethereum RPC | Возвращает состояние сети и оценку газа, принимает подписанную транзакцию. При подготовке и исполнении транзакции Rust сверяет `eth_chainId` с ID сети из запроса. | [Проверка RPC](../provider.rs), [отправка](../submission.rs) |
+
+Rust создаёт отдельный WebView с уникальной меткой для каждого экземпляра WalletKit и связывает с ним два канала Tauri. Главный WebView отправляет операции pairing, согласования и доставки ответа. SDK может зарегистрировать свой канал и вернуть типизированное сообщение только в связанный кошелёк. Манифест приложения проверяет разрешения и для локальных команд. Команды кошелька доступны только окну `main`, а у SDK есть только `walletconnect_host_listen` и `walletconnect_host_message`. При сбросе Rust уничтожает контекст со всеми таймерами и слушателями SDK. При включении Tor запись настроек ждёт уничтожения даже инициализирующегося контекста. При тайм-ауте pairing кошелёк сообщает, какие dApp отключены, и принимает свежую ссылку в новом контексте. [Нативный мост](../../../relay_host.rs), [права команд](../../../../permissions/application.toml), [контракт сообщений](../../../../../src/routes/ethereum/walletconnect/relay-wire.ts)
 
 Метка домена в WebView строится из WalletConnect Verify. `INVALID` и `isScam` отклоняются, а домен без подтверждения отображается как непроверенный. Если при подключении и при запросе получены два разных подтверждённых домена, запрос отклоняется. Для доступа WebView к relay и Verify действуют ограничения CSP. [Проверка домена](../../../../../src/routes/ethereum/walletconnect/protocol.ts), [CSP](../../../../tauri.conf.json)
 
@@ -129,7 +131,8 @@ Rust возвращает типизированный результат `rejec
 
 ```bash
 pnpm check
-node --test tests/walletconnect-relay.test.mjs
+node --experimental-strip-types --test tests/walletconnect-relay.test.mjs
+cargo test --manifest-path src-tauri/Cargo.toml --locked --test walletconnect_permissions
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib walletconnect -- --test-threads=1
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib chain::eth::submission -- --test-threads=1
 cargo test --manifest-path src-tauri/Cargo.toml --locked --lib session::session_keeper -- --test-threads=1

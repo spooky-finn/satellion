@@ -72,7 +72,10 @@ export class WalletConnectVM {
 
   private client?: WalletConnectRelay
   private context = new AbortController()
-  private cleanup = Promise.resolve()
+  private retiring?: WalletConnectRelay
+  private offline_transitions = 0
+
+  constructor(private readonly make_relay = open_relay) {}
 
   get busy() {
     return this.connecting || this.authorizing !== undefined
@@ -130,6 +133,7 @@ export class WalletConnectVM {
   async connect() {
     const settings = this.settings
     if (
+      this.offline_transitions > 0 ||
       !this.open ||
       !settings ||
       settings.disabled_reason ||
@@ -149,17 +153,15 @@ export class WalletConnectVM {
     try {
       const topic = await pairing_topic(uri)
       if (signal.aborted) return
-      const client =
-        this.client ?? (await this.start(settings.project_id, signal))
-      if (!client || signal.aborted || this.pending) return
-
       this.pairing = {
         topic,
         timer: setTimeout(() => {
-          this.clear_pairing()
-          this.error = 'Pairing timed out. Copy a new link from the dApp.'
+          if (!signal.aborted) this.recover_pairing()
         }, 45_000),
       }
+      const client =
+        this.client ?? (await this.start(settings.project_id, signal))
+      if (!client || signal.aborted || this.pending) return
       await client.pair({ uri })
     } catch {
       if (!signal.aborted) {
@@ -173,9 +175,9 @@ export class WalletConnectVM {
   }
 
   private async start(project_id: string, signal: AbortSignal) {
-    await this.cleanup
-    if (signal.aborted) return
-    const client = await open_relay(project_id, signal, {
+    await this.retiring?.close(true)
+    if (signal.aborted || this.offline_transitions > 0) return
+    const client = this.make_relay(project_id, {
       proposal: (relay, event) => {
         if (relay === this.client) void this.on_proposal(relay, event)
       },
@@ -192,14 +194,57 @@ export class WalletConnectVM {
         }
       },
     })
-    if (!client) return
-    if (signal.aborted) {
-      await client.close(false)
-      return
-    }
-
+    // Record ownership before SDK initialization or network activity completes.
+    // A reset can now destroy even a host whose ready promise never settles.
     this.client = client
+    try {
+      await client.ready
+    } catch (error) {
+      if (client === this.client) {
+        this.client = undefined
+        await this.retire(client, false)
+      }
+      throw error
+    }
+    if (signal.aborted || client !== this.client) return
     return client
+  }
+
+  private recover_pairing() {
+    const { settings, address, open } = this
+    const names = this.sessions.map(session => session.name)
+    void this.reset(false)
+    this.open = open
+    this.settings = settings
+    this.address = address
+    this.error = [
+      'Pairing timed out. Copy a fresh link from the dApp and try again.',
+      ...(names.length ? [`Disconnected dApps: ${names.join(', ')}.`] : []),
+    ].join(' ')
+  }
+
+  async while_relay_offline<T>(operation: () => Promise<T>) {
+    this.offline_transitions++
+    try {
+      await this.reset(false)
+      return await operation()
+    } finally {
+      this.offline_transitions--
+    }
+  }
+
+  private retire(client: WalletConnectRelay, notify: boolean) {
+    this.retiring = client
+    const done = client.close(notify)
+    void done.then(
+      () => {
+        if (this.retiring === client) this.retiring = undefined
+      },
+      () => {
+        this.error = 'Could not close the WalletConnect host. Try again.'
+      },
+    )
+    return done
   }
 
   private clear_pairing() {
@@ -653,6 +698,7 @@ export class WalletConnectVM {
     this.pending = undefined
     this.sessions = []
 
-    if (client) this.cleanup = client.close(notify_dapps).catch(() => {})
+    const owned = client ?? this.retiring
+    return owned ? this.retire(owned, notify_dapps) : Promise.resolve()
   }
 }

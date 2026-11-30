@@ -1,201 +1,222 @@
+import { Channel, invoke } from '@tauri-apps/api/core'
 import type { IWalletKit, WalletKitTypes } from '@reown/walletkit'
-import type { IKeyValueStorage } from '@walletconnect/keyvaluestorage'
-
-const disconnected = { code: 6000, message: 'Wallet disconnected' }
+import {
+  decode_params,
+  valid_proposal,
+  valid_request,
+  valid_session,
+  type Operation,
+  type RelayMessage,
+  type RelaySession,
+  type Transport,
+} from './relay-wire.ts'
 
 export interface WalletConnectRelay
   extends Pick<
     IWalletKit,
-    | 'pair'
-    | 'approveSession'
-    | 'rejectSession'
-    | 'respondSessionRequest'
-    | 'emitSessionEvent'
+    'pair' | 'rejectSession' | 'respondSessionRequest' | 'emitSessionEvent'
   > {
-  session: (
-    topic: string,
-  ) => ReturnType<IWalletKit['getActiveSessions']>[string] | undefined
-  disconnect: (topic: string) => Promise<void>
-  close: (notify_dapps: boolean) => Promise<void>
+  readonly ready: Promise<void>
+  approveSession(
+    args: Parameters<IWalletKit['approveSession']>[0],
+  ): Promise<RelaySession>
+  session(topic: string): RelaySession | undefined
+  disconnect(topic: string): Promise<void>
+  close(notify: boolean): Promise<void>
 }
 
-interface RelayHandlers {
-  proposal: (
+interface Handlers {
+  proposal(
     relay: WalletConnectRelay,
     event: WalletKitTypes.SessionProposal,
-  ) => void
-  request: (
+  ): void
+  request(
     relay: WalletConnectRelay,
     event: WalletKitTypes.SessionRequest,
     expiry: number,
-  ) => void
-  session_ended: (relay: WalletConnectRelay, topic: string) => void
-  proposal_expired: (relay: WalletConnectRelay, id: number) => void
+  ): void
+  session_ended(relay: WalletConnectRelay, topic: string): void
+  proposal_expired(relay: WalletConnectRelay, id: number): void
 }
 
-export function attach_relay(
-  client: IWalletKit,
-  handlers: RelayHandlers,
-  lifetime: AbortController,
-): WalletConnectRelay {
-  const sign_events = client.engine.signClient.events
-  const on_proposal = (event: WalletKitTypes.SessionProposal) =>
-    handlers.proposal(relay, event)
-  const on_request = (event: WalletKitTypes.SessionRequest) => {
-    const expiry = event.params.request.expiryTimestamp
-    if (expiry !== undefined) {
-      handlers.request(relay, event, expiry)
-      return
-    }
+interface Call {
+  approve: boolean
+  resolve(session?: RelaySession): void
+  reject(err: Error): void
+}
 
-    // The SDK starts its fallback deadline before queueing the request.
-    const { id, topic } = event
-    const pending = client
-      .getPendingSessionRequests()
-      .some(request => request.id === id && request.topic === topic)
-    if (pending && client.core.expirer.has(id))
-      handlers.request(relay, event, client.core.expirer.get(id).expiry)
+export function create_relay(
+  project: string,
+  handlers: Handlers,
+  host: Transport,
+): WalletConnectRelay {
+  let closing = false
+  let initialized = false
+  let handshake = false
+  let sequence = 0
+  let disposing: Promise<void> | undefined
+  let graceful: Promise<void> | undefined
+  const inactive = new Error('WalletConnect context closed.')
+  const requests = new Map<number, Call>()
+  const sessions = new Map<string, RelaySession>()
+  let started!: () => void
+  let failed!: (e: Error) => void
+  const ready = new Promise<void>((resolve, reject) => {
+    started = resolve
+    failed = reject
+  })
+
+  function call(cmd: Operation): Promise<RelaySession | undefined> {
+    if (closing && cmd.type !== 'notify') return Promise.reject(inactive)
+    const id = ++sequence
+    return new Promise((resolve, reject) => {
+      requests.set(id, { approve: cmd.type === 'approve', resolve, reject })
+      host.send({ ...cmd, id }).catch(() => {
+        requests.delete(id)
+        reject(new Error('Could not reach the WalletConnect host.'))
+      })
+    })
   }
-  const on_session_ended = ({ topic }: { topic: string }) =>
-    handlers.session_ended(relay, topic)
-  const on_proposal_expired = ({ id }: { id: number }) =>
-    handlers.proposal_expired(relay, id)
+
+  function dispose() {
+    if (!disposing) {
+      for (const pending of requests.values()) pending.reject(inactive)
+      requests.clear()
+      failed(inactive)
+      // Native creation can still be in flight. The SDK can only start after
+      // the handshake and a retired context ignores that handshake.
+      disposing = opened
+        .catch(() => {})
+        .then(() => host.dispose())
+        .catch(error => {
+          disposing = undefined // Retry destruction before allowing a successor.
+          throw error
+        })
+    }
+    return disposing
+  }
+
+  function receive(msg: RelayMessage) {
+    switch (msg.type) {
+      case 'ready':
+        if (closing || handshake) return
+        handshake = true
+        void call({ type: 'init', project }).then(() => {
+          initialized = true
+          started()
+        }, failed)
+        return
+      case 'ok':
+      case 'approved':
+      case 'error': {
+        const pending = requests.get(msg.id)
+        if (!pending) return
+        requests.delete(msg.id)
+        if (
+          msg.type === 'error' ||
+          (msg.type === 'approved') !== pending.approve
+        ) {
+          pending.reject(new Error('WalletConnect relay operation failed.'))
+        } else if (msg.type === 'approved') {
+          if (
+            closing ||
+            !valid_session(msg.session) ||
+            sessions.has(msg.session.topic)
+          )
+            pending.reject(new Error('Invalid WalletConnect session.'))
+          else {
+            sessions.set(msg.session.topic, msg.session)
+            pending.resolve(msg.session)
+          }
+        } else pending.resolve()
+        return
+      }
+    }
+    if (closing || !initialized) return
+    switch (msg.type) {
+      case 'proposal':
+        if (valid_proposal(msg.event)) handlers.proposal(relay, msg.event)
+        return
+      case 'request':
+        if (!valid_request(msg.event) || !Number.isSafeInteger(msg.expiry))
+          return
+        try {
+          msg.event.params.request.params = decode_params(
+            msg.event.params.request.params,
+          )
+        } catch {
+          return
+        }
+        handlers.request(relay, msg.event, msg.expiry)
+        return
+      case 'session_ended':
+        if (sessions.delete(msg.topic)) handlers.session_ended(relay, msg.topic)
+        return
+      case 'proposal_expired':
+        if (Number.isSafeInteger(msg.id))
+          handlers.proposal_expired(relay, msg.id)
+    }
+  }
+
   const relay: WalletConnectRelay = {
-    pair: client.pair.bind(client),
-    approveSession: client.approveSession.bind(client),
-    rejectSession: client.rejectSession.bind(client),
-    respondSessionRequest: client.respondSessionRequest.bind(client),
-    emitSessionEvent: client.emitSessionEvent.bind(client),
-    session: topic => client.getActiveSessions()[topic],
-    disconnect: topic =>
-      client.disconnectSession({ topic, reason: disconnected }),
-    async close(notify_dapps) {
-      client.off('session_proposal', on_proposal)
-      client.off('session_request', on_request)
-      client.off('session_delete', on_session_ended)
-      sign_events.off('session_expire', on_session_ended)
-      client.off('proposal_expire', on_proposal_expired)
-      await close_relay(client, notify_dapps, lifetime)
+    ready,
+    pair: async args => {
+      await call({ type: 'pair', args })
+    },
+    approveSession: async args => {
+      const session = await call({ type: 'approve', args })
+      if (!session) throw new Error('Missing approved session.')
+      return session
+    },
+    rejectSession: async args => {
+      await call({ type: 'reject', args })
+    },
+    respondSessionRequest: async args => {
+      await call({ type: 'respond', args })
+    },
+    emitSessionEvent: async args => {
+      await call({ type: 'emit', args })
+    },
+    session: topic => sessions.get(topic),
+    async disconnect(topic) {
+      sessions.delete(topic)
+      await call({ type: 'disconnect', topic })
+    },
+    close(notify) {
+      closing = true
+      sessions.clear()
+      if (!notify || !initialized || disposing) return dispose()
+      if (!graceful) {
+        let timer: ReturnType<typeof setTimeout>
+        const limit = new Promise<void>(resolve => {
+          timer = setTimeout(resolve, 1500)
+        })
+        graceful = Promise.race([call({ type: 'notify' }), limit])
+          .catch(() => {})
+          .then(() => {
+            clearTimeout(timer)
+            return dispose()
+          })
+          .finally(() => {
+            graceful = undefined
+          })
+      }
+      return graceful
     },
   }
-  client.on('session_proposal', on_proposal)
-  client.on('session_request', on_request)
-  client.on('session_delete', on_session_ended)
-  sign_events.on('session_expire', on_session_ended)
-  client.on('proposal_expire', on_proposal_expired)
+  const opened = host.open(receive)
+  void opened.catch(failed)
   return relay
 }
 
-/** Keep relay keys and sessions in memory for the current wallet context. */
-class MemoryStorage implements IKeyValueStorage {
-  private readonly data = new Map<string, unknown>()
-
-  async getKeys() {
-    return [...this.data.keys()]
-  }
-
-  async getEntries<T>() {
-    return [...this.data.entries()] as [string, T][]
-  }
-
-  async getItem<T>(key: string) {
-    return this.data.get(key) as T | undefined
-  }
-
-  async setItem<T>(key: string, value: T) {
-    this.data.set(key, value)
-  }
-
-  async removeItem(key: string) {
-    this.data.delete(key)
-  }
-}
-
-export async function open_relay(
-  project_id: string,
-  signal: AbortSignal,
-  handlers: RelayHandlers,
-) {
-  const [{ Core }, { WalletKit }] = await Promise.all([
-    import('@walletconnect/core'),
-    import('@reown/walletkit'),
-  ])
-  if (signal.aborted) return
-
-  const core = new Core({
-    projectId: project_id,
-    storage: new MemoryStorage(),
-    customStoragePrefix: crypto.randomUUID(),
-    telemetryEnabled: false,
-    logger: 'silent',
+export function open_relay(project: string, handlers: Handlers) {
+  const context = crypto.randomUUID().replaceAll('-', '')
+  return create_relay(project, handlers, {
+    open(receive) {
+      const events = new Channel<RelayMessage>(receive)
+      return invoke('walletconnect_host_open', { context, events })
+    },
+    send: command => invoke('walletconnect_host_send', { context, command }),
+    dispose: () => invoke('walletconnect_host_dispose', { context }),
   })
-
-  // The SDK retains its network listener after transportClose(). It checks
-  // online state before opening a socket, including on automatic reconnects.
-  const lifetime = new AbortController()
-  let attached = false
-  const ensure_active = () => {
-    lifetime.signal.throwIfAborted()
-    // During graceful retirement, use the existing connection for notices.
-    if (!attached || !core.relayer.connected) signal.throwIfAborted()
-  }
-  const confirm_online = core.relayer.confirmOnlineStateOrThrow.bind(
-    core.relayer,
-  )
-  core.relayer.confirmOnlineStateOrThrow = async () => {
-    ensure_active()
-    await confirm_online()
-    ensure_active()
-  }
-
-  try {
-    const client = await WalletKit.init({
-      core,
-      metadata: {
-        name: 'Satellion',
-        description: 'Satellion Ethereum wallet',
-        url: 'https://github.com/spooky-finn/satellion',
-        icons: [],
-      },
-    })
-    if (signal.aborted) {
-      await close_relay(client, false, lifetime)
-      return
-    }
-    const relay = attach_relay(client, handlers, lifetime)
-    attached = true
-    return relay
-  } catch {
-    lifetime.abort()
-    core.heartbeat.stop()
-    await core.relayer.transportClose().catch(() => {})
-    throw new Error('Could not connect to the WalletConnect relay.')
-  }
-}
-
-async function close_relay(
-  client: IWalletKit,
-  notify_dapps: boolean,
-  lifetime: AbortController,
-) {
-  try {
-    if (notify_dapps) {
-      const sessions = Object.keys(client.getActiveSessions())
-      const disconnecting = Promise.allSettled(
-        sessions.map(topic =>
-          client.disconnectSession({ topic, reason: disconnected }),
-        ),
-      )
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const deadline = new Promise<void>(resolve => {
-        timer = setTimeout(resolve, 1500)
-      })
-      await Promise.race([disconnecting, deadline])
-      clearTimeout(timer)
-    }
-  } finally {
-    lifetime.abort()
-    client.core.heartbeat.stop()
-    await client.core.relayer.transportClose().catch(() => {})
-  }
 }

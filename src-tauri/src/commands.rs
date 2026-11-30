@@ -377,10 +377,14 @@ pub async fn get_config_schema() -> Result<String, String> {
 #[tracing::instrument(name = "set_config", skip_all, err)]
 pub async fn set_config(
     input: Config,
+    relay: tauri::State<'_, crate::relay_host::RelayHost>,
     config: tauri::State<'_, Mutex<Config>>,
     sk: tauri::State<'_, SK>,
 ) -> Result<WalletConnectConfigChange, String> {
     let mut config = config.lock().await;
+    if input.tor.enabled {
+        relay.retire(None, &sk).await?;
+    }
     input.save()?;
     let change = WalletConnectConfig::from(&*config).change_to(&WalletConnectConfig::from(&input));
     if change != WalletConnectConfigChange::Unchanged {

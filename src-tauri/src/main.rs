@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use satellion_lib::{
     chain::eth,
-    codegen,
     config::Config,
     db,
     event_emitter::EventEmitter,
+    relay_host,
     repository::TxRepository,
     session::{SessionKeeper, SessionRevocation},
     system, utils,
@@ -34,7 +34,7 @@ pub async fn main() {
     let tx_builder = eth::TxBuilder::new(eth_batch_provider);
     let price_feed = eth::PriceFeed::new(eth_provider.clone());
 
-    tauri::Builder::default()
+    relay_host::install(tauri::Builder::default())
         .plugin(tauri_plugin_opener::init())
         .manage(db.clone())
         .manage(tx_repository)
@@ -69,7 +69,6 @@ pub async fn main() {
             tracing::info!("app started");
             Ok(())
         })
-        .invoke_handler(codegen::handlers().invoke_handler())
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
