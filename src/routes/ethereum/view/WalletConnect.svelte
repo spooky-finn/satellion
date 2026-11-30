@@ -37,6 +37,19 @@
     <p role="alert" class="error">{vm.error}</p>
   {/if}
 
+  {#if vm.uncertain_broadcasts.length}
+    <section class="soft-card stack compact">
+      <strong>Unconfirmed broadcasts</strong>
+      <p>Check these transactions before approving a retry.</p>
+      {#each vm.uncertain_broadcasts as { chain, hash } (`${chain}:${hash}`)}
+        <div class="row">
+          <span>{vm.chain_name(chain)}</span>
+          <Copyable value={hash} label="Copy unconfirmed transaction hash" />
+        </div>
+      {/each}
+    </section>
+  {/if}
+
   {#if peer}
     <div class="peer soft-card stack compact">
       <strong>{peer.name}</strong>

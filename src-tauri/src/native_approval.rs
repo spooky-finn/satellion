@@ -21,7 +21,7 @@ pub async fn confirm(
     detail: &str,
     accept: &str,
     ensure_active: impl Fn() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let _prompt = ACTIVE_PROMPT
         .try_lock()
         .map_err(|_| "Another wallet action is awaiting native confirmation")?;
@@ -85,8 +85,9 @@ pub async fn confirm(
         .map_err(|_| "Could not open the native wallet confirmation")?;
         // Keep the prompt reserved until it closes, even if the OS locks meanwhile.
         if !answer.await.unwrap_or(false) {
-            return Err("User rejected the wallet action".into());
+            return Ok(false);
         }
     }
-    ensure_active()
+    ensure_active()?;
+    Ok(true)
 }

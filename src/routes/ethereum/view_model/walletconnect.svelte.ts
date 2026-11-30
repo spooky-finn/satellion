@@ -1,6 +1,6 @@
-import type { IWalletKit } from '@reown/walletkit'
 import {
   commands,
+  type WalletConnectOutcome,
   type WalletConnectReview,
   type WalletConnectSettings,
 } from '../../../bindings/eth'
@@ -18,19 +18,30 @@ import {
   request_payload,
   verified_peer,
 } from '../walletconnect/protocol'
-import { close_relay, disconnected, open_relay } from '../walletconnect/relay'
+import { open_relay, type WalletConnectRelay } from '../walletconnect/relay'
 
 type PendingRequest = Request & {
   kind: 'request'
+  handle: string
   expires_at: number
-  review?: WalletConnectReview
-}
+  timer: ReturnType<typeof setTimeout>
+} & (
+    | { phase: 'preparing'; review?: never }
+    | { phase: 'settling'; expired: boolean; review?: never }
+    | { phase: 'ready' | 'approving'; review: WalletConnectReview }
+  )
 
 type Pending = ({ kind: 'proposal' } & Proposal) | PendingRequest
 
 interface Pairing {
   topic: string
   timer: ReturnType<typeof setTimeout>
+}
+
+interface UncertainBroadcast {
+  address: string
+  chain: number
+  hash: string
 }
 
 const rejected = { code: 4001, message: 'User rejected the request' }
@@ -47,9 +58,8 @@ function same_request(event: RequestEvent, current?: RequestEvent) {
 export class WalletConnectVM {
   open = $state(false)
   uri = $state('')
-  busy_approving = $state(false)
   error = $state('')
-  result = $state('')
+  result = $state.raw<{ hash: string }>()
   address = $state('')
   settings = $state.raw<WalletConnectSettings>()
   sessions = $state.raw<ConnectedApp[]>([])
@@ -58,11 +68,11 @@ export class WalletConnectVM {
   private pairing = $state.raw<Pairing>()
   private pending = $state.raw<Pending>()
   private authorizing = $state.raw<Promise<void>>()
+  private uncertain = $state.raw<UncertainBroadcast[]>([])
 
-  private client?: IWalletKit
+  private client?: WalletConnectRelay
   private context = new AbortController()
   private cleanup = Promise.resolve()
-  private request_timer?: ReturnType<typeof setTimeout>
 
   get busy() {
     return this.connecting || this.authorizing !== undefined
@@ -77,6 +87,20 @@ export class WalletConnectVM {
   }
 
   get request() {
+    const request = this.active_request
+    return request?.phase !== 'settling' ? request : undefined
+  }
+
+  get busy_approving() {
+    const phase = this.active_request?.phase
+    return phase === 'approving' || phase === 'settling'
+  }
+
+  get uncertain_broadcasts() {
+    return this.uncertain.filter(entry => entry.address === this.address)
+  }
+
+  private get active_request() {
     return this.pending?.kind === 'request' ? this.pending : undefined
   }
 
@@ -111,8 +135,7 @@ export class WalletConnectVM {
       settings.disabled_reason ||
       this.busy ||
       this.waiting ||
-      this.pending ||
-      this.busy_approving
+      this.pending
     )
       return
 
@@ -120,7 +143,7 @@ export class WalletConnectVM {
     const uri = this.uri.trim()
     this.uri = ''
     this.error = ''
-    this.result = ''
+    this.result = undefined
     this.connecting = true
 
     try {
@@ -152,53 +175,31 @@ export class WalletConnectVM {
   private async start(project_id: string, signal: AbortSignal) {
     await this.cleanup
     if (signal.aborted) return
-    const client = await open_relay(project_id, signal)
+    const client = await open_relay(project_id, signal, {
+      proposal: (relay, event) => {
+        if (relay === this.client) void this.on_proposal(relay, event)
+      },
+      request: (relay, event, expiry) => {
+        if (relay === this.client) void this.on_request(relay, event, expiry)
+      },
+      session_ended: (relay, topic) => {
+        if (relay === this.client) void this.remove_session(relay, topic)
+      },
+      proposal_expired: (relay, id) => {
+        if (relay === this.client && this.proposal?.id === id) {
+          this.pending = undefined
+          this.error = 'The connection proposal expired.'
+        }
+      },
+    })
     if (!client) return
     if (signal.aborted) {
-      await close_relay(client, false)
+      await client.close(false)
       return
     }
 
-    this.attach_client(client)
-    return client
-  }
-
-  private attach_client(client: IWalletKit) {
     this.client = client
-    client.on('session_proposal', event => {
-      if (client === this.client) void this.on_proposal(client, event)
-    })
-    client.on('session_request', event => {
-      if (client === this.client) void this.on_request(client, event)
-    })
-    const remove_session = ({ topic }: { topic: string }) => {
-      if (client === this.client) void this.remove_session(client, topic)
-    }
-    client.on('session_delete', remove_session)
-    client.engine.signClient.events.on('session_expire', remove_session)
-    client.on('proposal_expire', ({ id }) => {
-      if (client === this.client && this.proposal?.id === id) {
-        this.pending = undefined
-        this.error = 'The connection proposal expired.'
-      }
-    })
-    client.on('session_request_expire', ({ id }) => {
-      const request = this.request
-      if (request?.event.id === id)
-        void this.expire_request(client, request.event, false)
-    })
-    client.on('session_authenticate', ({ id }) => {
-      if (client !== this.client) return
-      void client
-        .rejectSessionAuthenticate({
-          id,
-          reason: {
-            code: 5101,
-            message: 'WalletConnect authentication is unsupported',
-          },
-        })
-        .catch(() => {})
-    })
+    return client
   }
 
   private clear_pairing() {
@@ -206,7 +207,7 @@ export class WalletConnectVM {
     this.pairing = undefined
   }
 
-  private async on_proposal(client: IWalletKit, event: ProposalEvent) {
+  private async on_proposal(client: WalletConnectRelay, event: ProposalEvent) {
     if (this.proposal?.id === event.id) return
     const { settings, address, pairing } = this
 
@@ -217,14 +218,13 @@ export class WalletConnectVM {
         !pairing ||
         event.params.pairingTopic !== pairing.topic ||
         this.pending ||
-        this.busy_approving ||
         this.sessions.length >= 16
       ) {
         throw new Error('No matching WalletConnect pairing.')
       }
       const proposal = await build_proposal(event, settings, address)
       if (client !== this.client || this.proposal?.id === event.id) return
-      if (this.pairing !== pairing || this.pending || this.busy_approving)
+      if (this.pairing !== pairing || this.pending)
         throw new Error('No matching WalletConnect pairing.')
 
       this.clear_pairing()
@@ -275,22 +275,27 @@ export class WalletConnectVM {
     }
   }
 
-  private async approve_session(client: IWalletKit, proposal: Proposal) {
+  private async approve_session(
+    client: WalletConnectRelay,
+    proposal: Proposal,
+  ) {
     const { topic } = await client.approveSession({
       id: proposal.id,
       namespaces: proposal.namespaces,
     })
     try {
-      if (client !== this.client || !client.getActiveSessions()[topic])
+      if (client !== this.client || !client.session(topic))
         throw new Error('Wallet context changed.')
       await commands
         .walletconnectAuthorize({
           topic,
           address: proposal.address,
+          origin: proposal.peer.origin,
+          verified: proposal.peer.verified,
           chains: proposal.chains,
         })
         .then(unwrap_result)
-      if (client !== this.client || !client.getActiveSessions()[topic])
+      if (client !== this.client || !client.session(topic))
         throw new Error('Wallet context changed.')
       this.sessions = [
         ...this.sessions,
@@ -298,20 +303,22 @@ export class WalletConnectVM {
       ]
     } catch (error) {
       await this.remove_session(client, topic)
-      await client
-        .disconnectSession({ topic, reason: disconnected })
-        .catch(() => {})
+      await client.disconnect(topic).catch(() => {})
       throw error
     }
   }
 
-  private async on_request(client: IWalletKit, event: RequestEvent) {
+  private async on_request(
+    client: WalletConnectRelay,
+    event: RequestEvent,
+    expiry: number,
+  ) {
     await this.authorizing?.catch(() => {})
     if (client !== this.client) return
-    if (same_request(event, this.request?.event)) return
+    if (same_request(event, this.active_request?.event)) return
 
     const app = this.sessions.find(session => session.topic === event.topic)
-    const sdk_session = client.getActiveSessions()[event.topic]
+    const sdk_session = client.session(event.topic)
     const chain = chain_number(event.params.chainId)
     const method = event.params.request.method
     if (
@@ -328,7 +335,7 @@ export class WalletConnectVM {
       return
     }
 
-    if (this.pending || this.busy_approving) {
+    if (this.pending) {
       await this.respond_error(client, event, {
         code: -32002,
         message: 'Another request is awaiting review',
@@ -338,37 +345,56 @@ export class WalletConnectVM {
 
     let preparing: PendingRequest | undefined
     try {
-      const peer = verified_peer(event.verifyContext, sdk_session.peer.metadata)
-      if (app.verified && peer.verified && app.origin !== peer.origin)
+      const request_peer = verified_peer(
+        event.verifyContext,
+        sdk_session.peer.metadata,
+      )
+      if (
+        app.verified &&
+        request_peer.verified &&
+        app.origin !== request_peer.origin
+      )
         throw new Error('The verified dApp domain changed.')
 
+      const peer = {
+        name: app.name,
+        origin: app.origin,
+        verified: app.verified && request_peer.verified,
+      }
       const request = { event, peer, chain }
-      const payload = request_payload(request, sdk_session.expiry)
+      const handle = crypto.randomUUID().replaceAll('-', '')
+      const payload = request_payload(
+        request,
+        sdk_session.expiry,
+        expiry,
+        handle,
+      )
       preparing = {
         kind: 'request',
         ...request,
+        phase: 'preparing',
+        handle,
         expires_at: payload.expires_at,
+        timer: setTimeout(
+          () => void this.expire_request(client, handle),
+          payload.expires_at * 1000 - Date.now(),
+        ),
       }
       this.error = ''
-      this.result = ''
+      this.result = undefined
       this.pending = preparing
       this.open = true
-      this.request_timer = setTimeout(
-        () => void this.expire_request(client, event, true),
-        payload.expires_at * 1000 - Date.now(),
-      )
       const review = await commands
         .walletconnectPrepare(payload)
         .then(unwrap_result)
 
-      if (client === this.client && this.pending === preparing)
-        this.pending = { ...preparing, review }
-      else if (!same_request(event, this.request?.event))
-        await this.reject_native(client, event)
+      if (client === this.client && this.active_request === preparing)
+        this.pending = { ...preparing, phase: 'ready', review }
+      else await this.reject_native(handle)
     } catch (error) {
       if (client !== this.client || (preparing && this.pending !== preparing))
         return
-      if (preparing) this.clear_request()
+      if (preparing) this.settle_request(preparing)
       this.error =
         error instanceof Error
           ? error.message
@@ -377,98 +403,144 @@ export class WalletConnectVM {
         code: -32000,
         message: 'Wallet could not prepare the request',
       })
+      if (preparing) this.finish_request(client, preparing.handle)
     }
   }
 
   private clear_request() {
-    if (!this.request) return
-    clearTimeout(this.request_timer)
-    this.request_timer = undefined
+    const request = this.active_request
+    if (!request) return
+    clearTimeout(request.timer)
     this.pending = undefined
   }
 
-  private async expire_request(
-    client: IWalletKit,
-    event: RequestEvent,
-    respond: boolean,
-  ) {
-    if (client !== this.client || this.request?.event !== event) return
-    const approving = this.busy_approving
-    this.clear_request()
+  private settle_request(request: PendingRequest, expired = false) {
+    clearTimeout(request.timer)
+    this.pending = { ...request, phase: 'settling', expired, review: undefined }
+  }
+
+  private finish_request(client: WalletConnectRelay, handle: string) {
+    if (client === this.client && this.active_request?.handle === handle)
+      this.clear_request()
+  }
+
+  private async expire_request(client: WalletConnectRelay, handle: string) {
+    const request = this.active_request
+    if (
+      client !== this.client ||
+      request?.handle !== handle ||
+      request.phase === 'settling'
+    )
+      return
+
+    this.settle_request(request, true)
     this.error = expired.message
-    await this.reject_native(client, event)
-    // An in-flight approval may still return a submitted transaction hash.
-    if (respond && !approving) await this.respond_error(client, event, expired)
+    await this.reject_native(handle)
+    // Approval owns response delivery once it starts, including after expiry.
+    if (request.phase === 'approving') return
+
+    await this.respond_error(client, request.event, expired)
+    this.finish_request(client, handle)
   }
 
   async decide_request(approved: boolean) {
     const { client, request } = this
-    if (
-      !client ||
-      !request ||
-      this.busy_approving ||
-      (approved && !request.review)
-    )
-      return
+    if (!client || !request || request.phase === 'approving') return
+    if (approved && request.phase !== 'ready') return
 
-    const { event, review } = request
+    const { event, handle } = request
+    const address = this.address
     if (approved && request.expires_at * 1000 <= Date.now()) {
-      await this.expire_request(client, event, true)
+      await this.expire_request(client, handle)
       return
     }
-    this.error = ''
-    this.busy_approving = true
 
+    this.error = ''
     try {
       if (!approved) {
-        this.clear_request()
-        await this.reject_native(client, event)
+        this.settle_request(request)
+        await this.reject_native(handle)
         await this.respond_error(client, event, rejected)
         return
       }
 
-      let result: string | null
+      if (request.phase !== 'ready') return
+      this.pending = { ...request, phase: 'approving' }
+      let outcome: WalletConnectOutcome
       try {
-        result = await commands
-          .walletconnectApprove(event.topic, String(event.id))
+        outcome = await commands
+          .walletconnectApprove(handle)
           .then(unwrap_result)
       } catch (error) {
-        const cancelled =
-          error instanceof Error &&
-          error.message === 'User rejected the wallet action'
-        await this.respond_error(
-          client,
-          event,
-          cancelled
-            ? rejected
-            : {
-                code: -32000,
-                message: 'Wallet could not complete the request',
-              },
-        )
-        if (cancelled) return
-        throw error
+        const current = this.active_request
+        if (
+          current?.phase === 'settling' &&
+          current.handle === handle &&
+          current.expired
+        ) {
+          outcome = { kind: 'expired' }
+        } else {
+          await this.respond_error(client, event, {
+            code: -32000,
+            message: 'Wallet could not complete the request',
+          })
+          throw error
+        }
+      }
+      if (outcome.kind === 'broadcast_uncertain') {
+        const { hash } = outcome
+        this.uncertain = [
+          { address, chain: request.chain, hash },
+          ...this.uncertain.filter(
+            entry => entry.hash !== hash || entry.chain !== request.chain,
+          ),
+        ].slice(0, 16)
       }
       if (client !== this.client) return
+      this.settle_request(request)
+      this.error = ''
 
-      if (event.params.request.method === 'eth_sendTransaction')
-        this.result = result ?? ''
+      switch (outcome.kind) {
+        case 'rejected':
+          await this.respond_error(client, event, rejected)
+          return
+        case 'expired':
+          this.error = expired.message
+          await this.respond_error(client, event, expired)
+          return
+        case 'broadcast_uncertain':
+          this.error = outcome.message
+          await this.respond_error(client, event, {
+            code: -32000,
+            message:
+              'Transaction may have been broadcast. Check the hash before retrying.',
+            data: outcome.hash,
+          })
+          return
+        case 'submitted':
+          this.result = { hash: outcome.hash }
+          break
+      }
 
+      const result =
+        outcome.kind === 'submitted'
+          ? outcome.hash
+          : outcome.kind === 'signature'
+            ? outcome.signature
+            : null
       await client.respondSessionRequest({
         topic: event.topic,
         response: { id: event.id, jsonrpc: '2.0', result },
       })
       if (client !== this.client) return
-      if (this.error === expired.message) this.error = ''
 
-      const switch_chain = review?.switch_chain
-      if (switch_chain) {
+      if (outcome.kind === 'chain_switched') {
         await client.emitSessionEvent({
           topic: event.topic,
-          chainId: `eip155:${switch_chain}`,
+          chainId: `eip155:${outcome.chain}`,
           event: {
             name: 'chainChanged',
-            data: `0x${switch_chain.toString(16)}`,
+            data: `0x${outcome.chain.toString(16)}`,
           },
         })
       }
@@ -481,15 +553,12 @@ export class WalletConnectVM {
             : 'WalletConnect could not complete the request.'
       }
     } finally {
-      if (client === this.client) {
-        if (this.request?.event === event) this.clear_request()
-        this.busy_approving = false
-      }
+      this.finish_request(client, handle)
     }
   }
 
   private async respond_error(
-    client: IWalletKit,
+    client: WalletConnectRelay,
     event: RequestEvent,
     error: RpcError,
   ) {
@@ -505,17 +574,18 @@ export class WalletConnectVM {
       })
   }
 
-  private async reject_native(client: IWalletKit, event: RequestEvent) {
-    if (client !== this.client) return
-    await commands
-      .walletconnectReject(event.topic, String(event.id))
-      .catch(() => {})
+  private async reject_native(handle: string) {
+    await commands.walletconnectReject(handle).catch(() => {})
   }
 
-  private async remove_session(client: IWalletKit, topic: string) {
+  private async remove_session(client: WalletConnectRelay, topic: string) {
     if (client === this.client) {
       this.sessions = this.sessions.filter(session => session.topic !== topic)
-      if (this.request?.event.topic === topic) this.clear_request()
+      const request = this.active_request
+      if (request?.event.topic === topic) {
+        if (request.phase === 'approving') this.settle_request(request)
+        else if (request.phase !== 'settling') this.clear_request()
+      }
     }
     await commands.walletconnectDisconnect(topic).catch(() => {})
   }
@@ -525,7 +595,7 @@ export class WalletConnectVM {
     if (!client) return
     await this.remove_session(client, topic)
     try {
-      await client.disconnectSession({ topic, reason: disconnected })
+      await client.disconnect(topic)
     } catch {
       if (client === this.client)
         this.error =
@@ -556,14 +626,13 @@ export class WalletConnectVM {
     this.open = false
     this.uri = ''
     this.error = ''
-    this.result = ''
+    this.result = undefined
     this.connecting = false
-    this.busy_approving = false
     this.address = ''
     this.settings = undefined
     this.pending = undefined
     this.sessions = []
 
-    if (client) this.cleanup = close_relay(client, notify_dapps).catch(() => {})
+    if (client) this.cleanup = client.close(notify_dapps).catch(() => {})
   }
 }

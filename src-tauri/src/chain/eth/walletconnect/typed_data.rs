@@ -334,17 +334,7 @@ mod tests {
     use super::*;
 
     fn review() -> WalletConnectReview {
-        WalletConnectReview {
-            title: String::new(),
-            target: None,
-            value_eth: None,
-            fee_eth: None,
-            spender: None,
-            allowance: None,
-            details: None,
-            switch_chain: None,
-            fields: Vec::new(),
-        }
+        WalletConnectReview::default()
     }
 
     #[test]

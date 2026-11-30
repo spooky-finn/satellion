@@ -24,6 +24,8 @@ pub(crate) struct WalletConnectState {
 pub struct WalletConnectGrant {
     topic: String,
     address: String,
+    origin: Option<String>,
+    verified: bool,
     chains: Vec<WalletConnectChainGrant>,
 }
 
@@ -55,8 +57,37 @@ impl WalletConnectGrant {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Peer {
+    origin: Option<String>,
+    verified: bool,
+}
+
+impl Peer {
+    fn from_grant(grant: &WalletConnectGrant) -> Self {
+        let origin = grant
+            .origin
+            .as_deref()
+            .filter(|origin| origin.len() <= 512)
+            .and_then(|origin| tauri::Url::parse(origin).ok())
+            .filter(|url| matches!(url.scheme(), "https" | "http") && url.host().is_some())
+            .map(|url| url.origin().ascii_serialization());
+        let verified = origin.is_some() && grant.verified;
+        Self { origin, verified }
+    }
+
+    pub(super) fn display(&self) -> String {
+        match &self.origin {
+            Some(origin) if self.verified => format!("{origin} (verified by WalletConnect)"),
+            Some(origin) => format!("{origin} (unverified domain)"),
+            None => "Unknown domain (unverified)".into(),
+        }
+    }
+}
+
 struct Grant {
     address: Address,
+    peer: Peer,
     chains: Vec<WalletConnectChainGrant>,
     requests: HashMap<String, u32>,
     cancelled: CancellationToken,
@@ -72,19 +103,14 @@ impl Drop for Grant {
 #[derive(Clone, PartialEq, Eq)]
 struct RequestKey {
     topic: String,
-    id: String,
+    handle: String,
     instance: u128,
-}
-
-impl RequestKey {
-    fn matches(&self, topic: &str, id: &str) -> bool {
-        self.topic == topic && self.id == id
-    }
 }
 
 struct PendingRequest {
     key: RequestKey,
     address: Address,
+    peer: Peer,
     chain: u32,
     expires_at: u32,
     cancelled: CancellationToken,
@@ -95,6 +121,7 @@ enum RequestPhase {
     Preparing,
     Ready(Box<PreparedRequest>),
     Confirming,
+    Executing,
 }
 
 pub(super) struct Preparation {
@@ -107,6 +134,7 @@ pub(super) struct Preparation {
 pub(super) struct Approval {
     key: RequestKey,
     pub(super) address: Address,
+    pub(super) peer: Peer,
     pub(super) chain: u32,
     pub(super) expires_at: u32,
     pub(super) url: String,
@@ -127,10 +155,12 @@ impl WalletConnectState {
         if self.grants.len() >= MAX_GRANTS || self.grants.contains_key(&grant.topic) {
             return Err("Disconnect a WalletConnect session before connecting another".into());
         }
+        let peer = Peer::from_grant(&grant);
         self.grants.insert(
             grant.topic,
             Grant {
                 address,
+                peer,
                 chains: grant.chains,
                 requests: HashMap::new(),
                 cancelled: CancellationToken::new(),
@@ -166,6 +196,14 @@ impl WalletConnectState {
         {
             return Err("This account, network or method is outside the approved session".into());
         }
+        let mut peer = grant.peer.clone();
+        if let (true, Some(origin)) = (peer.verified, &request.verified_origin)
+            && peer.origin.as_ref() != Some(origin)
+        {
+            return Err("The verified dApp domain changed".into());
+        }
+        peer.verified &= request.verified_origin.is_some();
+
         grant.requests.retain(|_, expiry| *expiry > now);
         if grant.requests.len() >= MAX_REQUESTS_PER_GRANT
             || grant.requests.contains_key(&request.id)
@@ -177,13 +215,14 @@ impl WalletConnectState {
             .insert(request.id.clone(), request.expires_at);
         let key = RequestKey {
             topic: request.topic.clone(),
-            id: request.id.clone(),
+            handle: request.handle.clone(),
             instance: rand::random(),
         };
         let cancelled = grant.cancelled.child_token();
         self.pending = Some(PendingRequest {
             key: key.clone(),
             address,
+            peer,
             chain: request.chain,
             expires_at: request.expires_at,
             cancelled: cancelled.clone(),
@@ -223,8 +262,8 @@ impl WalletConnectState {
         }
     }
 
-    pub(super) fn reject(&mut self, topic: &str, id: &str) {
-        self.cancel_pending_if(|pending| pending.key.matches(topic, id));
+    pub(super) fn reject(&mut self, handle: &str) {
+        self.cancel_pending_if(|pending| pending.key.handle == handle);
     }
 
     fn cancel_pending_if(&mut self, matches: impl FnOnce(&PendingRequest) -> bool) {
@@ -235,21 +274,28 @@ impl WalletConnectState {
 
     pub(super) fn claim_approval(
         &mut self,
-        topic: &str,
-        id: &str,
+        handle: &str,
         settings: &WalletConnectConfig<'_>,
         access: SessionAccess,
         now: u32,
-    ) -> Result<Approval, String> {
+    ) -> Result<Option<Approval>, String> {
         let pending = self
             .pending
             .as_mut()
             .filter(|pending| {
-                pending.key.matches(topic, id) && !matches!(pending.phase, RequestPhase::Confirming)
+                pending.key.handle == handle
+                    && matches!(
+                        pending.phase,
+                        RequestPhase::Preparing | RequestPhase::Ready(_)
+                    )
             })
             .ok_or("No matching WalletConnect request to approve")?;
-        if pending.cancelled.is_cancelled() || pending.expires_at <= now {
-            return Err("WalletConnect request expired or disconnected".into());
+        if pending.expires_at <= now {
+            self.reject(handle);
+            return Ok(None);
+        }
+        if pending.cancelled.is_cancelled() {
+            return Err("WalletConnect request disconnected".into());
         }
         let url = settings.rpc_url(pending.chain)?.to_owned();
         let prepared = match std::mem::replace(&mut pending.phase, RequestPhase::Confirming) {
@@ -259,25 +305,32 @@ impl WalletConnectState {
                 return Err("The WalletConnect request is still being prepared".into());
             }
         };
-        Ok(Approval {
+        Ok(Some(Approval {
             key: pending.key.clone(),
             address: pending.address,
+            peer: pending.peer.clone(),
             chain: pending.chain,
             expires_at: pending.expires_at,
             url,
             prepared,
             access,
             cancelled: pending.cancelled.clone(),
-        })
+        }))
     }
 
-    /// Removes the exact approval. On success the token remains live for
-    /// broadcast.
-    pub(super) fn take_confirmation(&mut self, approval: &Approval) -> Option<CancellationToken> {
-        self.pending
-            .take_if(|pending| {
-                pending.key == approval.key && matches!(pending.phase, RequestPhase::Confirming)
-            })
-            .map(|pending| pending.cancelled)
+    /// Consumes confirmation once while keeping the request cancellable during execution.
+    pub(super) fn consume_confirmation(&mut self, approval: &Approval) -> bool {
+        if let Some(pending) = self.pending.as_mut().filter(|pending| {
+            pending.key == approval.key && matches!(pending.phase, RequestPhase::Confirming)
+        }) {
+            pending.phase = RequestPhase::Executing;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn finish_approval(&mut self, approval: &Approval) {
+        self.cancel_pending_if(|pending| pending.key == approval.key);
     }
 }

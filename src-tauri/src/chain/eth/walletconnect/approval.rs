@@ -3,26 +3,44 @@ use alloy::{
     network::TxSignerSync,
     primitives::{B256, hex},
     providers::Provider,
-    rpc::types::TransactionRequest,
     signers::{SignerSync, local::PrivateKeySigner},
 };
-use tokio::sync::Mutex;
+use serde::Serialize;
+use specta::Type;
+use tokio::{sync::Mutex, time::Instant};
 
-use super::{WalletConnectConfig, now, request::Action, state::Approval};
+use super::{
+    WalletConnectConfig, now,
+    request::{Action, PreparedTransaction, time_remaining},
+    state::Approval,
+};
 use crate::{
     chain_trait::SecureKey,
     config::Config,
-    eth::{provider::checked_http_provider, submission::submit_transaction},
+    eth::{
+        provider::checked_http_provider,
+        submission::{SubmissionError, submit_transaction},
+    },
     session::SK,
 };
 
+#[derive(Debug, PartialEq, Eq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WalletConnectOutcome {
+    Rejected,
+    Expired,
+    Signature { signature: String },
+    ChainSwitched { chain: u32 },
+    Submitted { hash: String },
+    BroadcastUncertain { hash: String, message: String },
+}
+
 pub(super) async fn approve_request(
-    topic: &str,
-    id: &str,
+    handle: &str,
     config: &Mutex<Config>,
     sk: &SK,
-    confirm: impl AsyncFnOnce(&Approval) -> Result<(), String>,
-) -> Result<Option<String>, String> {
+    confirm: impl AsyncFnOnce(&Approval) -> Result<bool, String>,
+) -> Result<WalletConnectOutcome, String> {
     // Configuration changes also acquire these locks in config-then-session order.
     let approval = {
         let config = config.lock().await;
@@ -32,23 +50,37 @@ pub(super) async fn approve_request(
         let access = session.access().clone();
         session
             .walletconnect
-            .claim_approval(topic, id, &settings, access, now())?
+            .claim_approval(handle, &settings, access, now())?
+    };
+    let Some(approval) = approval else {
+        return Ok(WalletConnectOutcome::Expired);
     };
 
     let result = match confirm(&approval).await {
-        Ok(()) => approval.execute(config, sk).await,
+        _ if approval.expires_at <= now() => Ok(WalletConnectOutcome::Expired),
+        Ok(true) => approval.execute(config, sk).await,
+        Ok(false) => Ok(WalletConnectOutcome::Rejected),
         Err(error) => Err(error),
     };
-    if result.is_err()
-        && let Ok(session) = sk.lock().await.unexpired_session()
-        && let Some(cancelled) = session.walletconnect.take_confirmation(&approval)
-    {
-        cancelled.cancel();
+    if let Ok(session) = sk.lock().await.unexpired_session() {
+        session.walletconnect.finish_approval(&approval);
+    }
+    if result.is_err() && approval.expires_at <= now() {
+        return Ok(WalletConnectOutcome::Expired);
     }
     result
 }
 
 impl Approval {
+    pub(super) fn description(&self) -> String {
+        // The WebView displays full calldata. The native dialog shows its fixed-size
+        // summary and digest so long calls do not require dozens of dialog pages.
+        let show_details = !matches!(self.prepared.action, Action::Transaction(_));
+        self.prepared
+            .review
+            .description(&self.peer, self.address, self.chain, show_details)
+    }
+
     pub(super) fn ensure_active(&self) -> Result<(), String> {
         if self.expires_at <= now() || self.access.is_cancelled() || self.cancelled.is_cancelled() {
             return Err(
@@ -58,11 +90,26 @@ impl Approval {
         Ok(())
     }
 
-    async fn execute(&self, config: &Mutex<Config>, sk: &SK) -> Result<Option<String>, String> {
+    async fn execute(
+        &self,
+        config: &Mutex<Config>,
+        sk: &SK,
+    ) -> Result<WalletConnectOutcome, String> {
         let signature = match &self.prepared.action {
-            Action::Transaction(tx) => {
-                let hash = self.submit(tx, config, sk).await?;
-                return Ok(Some(hash.to_string()));
+            Action::Transaction(transaction) => {
+                return match self.submit(transaction, config, sk).await {
+                    Ok(hash) => Ok(WalletConnectOutcome::Submitted {
+                        hash: hash.to_string(),
+                    }),
+                    Err(SubmissionError::Expired) => Ok(WalletConnectOutcome::Expired),
+                    Err(SubmissionError::Uncertain { hash, message }) => {
+                        Ok(WalletConnectOutcome::BroadcastUncertain {
+                            hash: hash.to_string(),
+                            message,
+                        })
+                    }
+                    Err(SubmissionError::Failed(message)) => Err(message),
+                };
             }
             Action::Message(message) => {
                 self.with_signer(config, sk, |signer| {
@@ -80,43 +127,65 @@ impl Approval {
                 })
                 .await
             }
-            Action::SwitchChain => return self.with_signer(config, sk, |_| Ok(None)).await,
+            Action::SwitchChain(chain) => {
+                return self
+                    .with_signer(config, sk, |_| {
+                        Ok(WalletConnectOutcome::ChainSwitched { chain: *chain })
+                    })
+                    .await;
+            }
         }?;
-        Ok(Some(format!("0x{}", hex::encode(signature.as_bytes()))))
+        Ok(WalletConnectOutcome::Signature {
+            signature: format!("0x{}", hex::encode(signature.as_bytes())),
+        })
     }
 
     async fn submit(
         &self,
-        tx: &TransactionRequest,
+        transaction: &PreparedTransaction,
         config: &Mutex<Config>,
         sk: &SK,
-    ) -> Result<B256, String> {
-        let (hash, ()) = submit_transaction(&self.access, Some(&self.cancelled), async {
-            self.ensure_active()?;
-            let provider = checked_http_provider(&self.url, self.chain).await?;
-            let nonce = provider
-                .get_transaction_count(self.address)
-                .pending()
-                .await
-                .map_err(|_| "Could not get the pending nonce for this account")?;
-            if tx.nonce.is_some_and(|requested| requested != nonce) {
-                return Err("The dApp requested a nonce that no longer matches the account".into());
-            }
-            let mut tx = tx.clone();
-            tx.nonce = Some(nonce);
-            let mut tx = tx
-                .build_1559()
-                .map_err(|_| "Could not build the approved Ethereum transaction")?;
-            let signature = self
-                .with_signer(config, sk, |signer| {
-                    signer
-                        .sign_transaction_sync(&mut tx)
-                        .map_err(|_| "Could not sign the approved transaction".into())
-                })
-                .await?;
-            self.ensure_active()?;
-            Ok((provider, TxEnvelope::Eip1559(tx.into_signed(signature)), ()))
-        })
+    ) -> Result<B256, SubmissionError> {
+        let deadline = Instant::now() + time_remaining(self.expires_at);
+        let (hash, ()) = submit_transaction(
+            &self.access,
+            Some((&self.cancelled, deadline)),
+            async {
+                self.ensure_active()?;
+                if transaction.previous_broadcast != transaction.intent.previous_broadcast() {
+                    return Err(
+                        "A matching transaction may have been broadcast. Review a fresh request."
+                            .into(),
+                    );
+                }
+                let provider = checked_http_provider(&self.url, self.chain).await?;
+                let nonce = provider
+                    .get_transaction_count(self.address)
+                    .pending()
+                    .await
+                    .map_err(|_| "Could not get the pending nonce for this account")?;
+                if transaction.tx.nonce != Some(nonce) {
+                    return Err(
+                        "The account nonce changed. Review a fresh transaction request.".into(),
+                    );
+                }
+                let mut tx = transaction
+                    .tx
+                    .clone()
+                    .build_1559()
+                    .map_err(|_| "Could not build the approved Ethereum transaction")?;
+                let signature = self
+                    .with_signer(config, sk, |signer| {
+                        signer
+                            .sign_transaction_sync(&mut tx)
+                            .map_err(|_| "Could not sign the approved transaction".into())
+                    })
+                    .await?;
+                self.ensure_active()?;
+                Ok((provider, TxEnvelope::Eip1559(tx.into_signed(signature)), ()))
+            },
+            |hash| transaction.intent.remember_broadcast(hash),
+        )
         .await?;
         Ok(hash)
     }
@@ -136,10 +205,9 @@ impl Approval {
             .await
             .with_current_session(&self.access, |session| {
                 self.ensure_active()?;
-                session
-                    .walletconnect
-                    .take_confirmation(self)
-                    .ok_or("The WalletConnect request was cancelled")?;
+                if !session.walletconnect.consume_confirmation(self) {
+                    return Err("The WalletConnect request was cancelled".into());
+                }
                 let key = session.wallet.eth.prk()?;
                 let signer = key.expose();
                 if signer.address() != self.address {

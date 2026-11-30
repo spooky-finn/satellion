@@ -10,7 +10,8 @@ use specta::Type;
 use tokio::sync::Mutex;
 
 use super::{
-    WalletConnectConfig, WalletConnectReview, active_address, now, transactions, typed_data,
+    WalletConnectConfig, WalletConnectReview, active_address, effects, now,
+    retry::TransactionIntent, transaction_review, transactions, typed_data,
 };
 use crate::{config::Config, eth::provider::checked_http_provider, session::SK};
 
@@ -28,8 +29,10 @@ const MAX_REQUEST_LIFETIME: u32 = 7 * 24 * 60 * 60;
 pub struct WalletConnectRequest {
     pub(super) topic: String,
     pub(super) id: String,
+    pub(super) handle: String,
     pub(super) chain: u32,
     pub(super) method: String,
+    pub(super) verified_origin: Option<String>,
     params_json: String,
     pub(super) expires_at: u32,
 }
@@ -39,24 +42,32 @@ impl WalletConnectRequest {
         if self.expires_at <= now
             || self.expires_at.saturating_sub(now) > MAX_REQUEST_LIFETIME
             || self.id.parse::<u64>().is_err()
+            || self.handle.len() != 32
+            || !self.handle.bytes().all(|byte| byte.is_ascii_hexdigit())
             || self.params_json.len() > MAX_REQUEST_BYTES
         {
             return Err("Invalid or expired WalletConnect request".into());
         }
         Ok(())
     }
+}
 
-    fn time_remaining(&self) -> Duration {
-        let expiry = UNIX_EPOCH + Duration::from_secs(self.expires_at.into());
-        expiry.duration_since(SystemTime::now()).unwrap_or_default()
-    }
+pub(super) fn time_remaining(expires_at: u32) -> Duration {
+    let expiry = UNIX_EPOCH + Duration::from_secs(expires_at.into());
+    expiry.duration_since(SystemTime::now()).unwrap_or_default()
 }
 
 pub(super) enum Action {
-    Transaction(Box<TransactionRequest>),
+    Transaction(Box<PreparedTransaction>),
     Message(Bytes),
     TypedData(B256),
-    SwitchChain,
+    SwitchChain(u32),
+}
+
+pub(super) struct PreparedTransaction {
+    pub(super) tx: TransactionRequest,
+    pub(super) intent: TransactionIntent,
+    pub(super) previous_broadcast: Option<B256>,
 }
 
 pub(super) struct PreparedRequest {
@@ -89,7 +100,7 @@ pub(super) async fn prepare_request(
         biased;
         _ = access.cancelled() => Err("The wallet locked during request preparation".into()),
         _ = preparation.cancelled.cancelled() => return Err("WalletConnect request was cancelled during preparation".into()),
-        _ = tokio::time::sleep(request.time_remaining()) => Err("The WalletConnect request expired".into()),
+        _ = tokio::time::sleep(time_remaining(request.expires_at)) => Err("The WalletConnect request expired".into()),
         result = prepare_action(request, &url, preparation.address, &preparation.chains) => result,
     };
     let config = config.lock().await;
@@ -119,12 +130,67 @@ async fn prepare_action(
         ("eth_sendTransaction", [transaction]) => {
             let tx = transactions::parse_transaction(transaction, address, request.chain)?;
             let provider = checked_http_provider(url, request.chain).await?;
-            transactions::review_transaction(&provider, &tx, &mut review, request.chain, address)
-                .await?;
+            transaction_review::review_transaction(
+                &provider,
+                &tx,
+                &mut review,
+                request.chain,
+                address,
+            )
+            .await?;
             let (tx, fee) = transactions::estimate_transaction(&provider, tx).await?;
+            let needs_effect_review = review.warning.is_some();
+            let base = matches!(request.chain, 8453 | 84532);
+            let (simulation, l1_fee) = tokio::join!(
+                async {
+                    if needs_effect_review {
+                        effects::review_simulated_effects(
+                            &provider,
+                            &tx,
+                            request.chain,
+                            &mut review,
+                        )
+                        .await
+                    } else {
+                        Ok(())
+                    }
+                },
+                async {
+                    if base {
+                        transactions::estimate_l1_fee(&provider, &tx).await
+                    } else {
+                        None
+                    }
+                },
+            );
+            simulation?;
+            if let Some(fee) = l1_fee {
+                review.fields.insert(
+                    0,
+                    (
+                        "Estimated Base L1 data fee".into(),
+                        format!("{fee} ETH (may change before inclusion)"),
+                    ),
+                );
+            } else if base {
+                review.warn("Base L1 data fee estimate unavailable. An additional fee will apply.");
+            }
             review.value_eth = Some(format_ether(tx.value.unwrap_or_default()));
             review.fee_eth = Some(format_ether(fee));
-            Action::Transaction(Box::new(tx))
+            let intent = TransactionIntent::new(request.chain, address, &tx)
+                .ok_or("Could not identify the prepared transaction")?;
+            let previous_broadcast = intent.previous_broadcast();
+            if let Some(hash) = previous_broadcast {
+                review.warn("A previous matching transaction may already have executed. Check its hash before sending again.");
+                review
+                    .fields
+                    .push(("Previous broadcast hash".into(), hash.to_string()));
+            }
+            Action::Transaction(Box::new(PreparedTransaction {
+                tx,
+                intent,
+                previous_broadcast,
+            }))
         }
         ("personal_sign", [message, from]) => {
             check_signer(from, address)?;
@@ -159,7 +225,7 @@ async fn prepare_action(
                 .ok_or("The requested network is outside the approved session")?;
             review.title = "Switch network".into();
             review.switch_chain = Some(id);
-            Action::SwitchChain
+            Action::SwitchChain(id)
         }
         _ => return Err("Unsupported WalletConnect request or parameters".into()),
     };

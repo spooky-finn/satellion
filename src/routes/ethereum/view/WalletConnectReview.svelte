@@ -37,6 +37,10 @@
   })
 </script>
 
+{#if review.warning}
+  <p class="review-warning">{review.warning}</p>
+{/if}
+
 <dl>
   {#each fields as [ label, value ] (label)}
     <div class="review-field">
@@ -46,10 +50,6 @@
   {/each}
 </dl>
 
-{#if review.fee_eth !== null && (chain === 8453 || chain === 84532)}
-  <p class="muted">Base L1 data fees may apply separately.</p>
-{/if}
-
 {#if review.details}
   <details open={!transaction}>
     <summary>{transaction ? 'Calldata' : 'Data to sign'}</summary>
@@ -58,6 +58,14 @@
 {/if}
 
 <style>
+  .review-warning {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--app-warning-soft);
+    color: var(--app-warning-text);
+    white-space: pre-line;
+  }
+
   .review-field {
     display: grid;
     grid-template-columns: minmax(8rem, 1fr) minmax(0, 3fr);
@@ -73,6 +81,10 @@
   dd,
   pre {
     overflow-wrap: anywhere;
+  }
+
+  dd {
+    white-space: pre-line;
   }
 
   pre {

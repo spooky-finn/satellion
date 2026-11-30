@@ -19,7 +19,7 @@
   {#if vm.result}
     <div class="soft-card row between" role="status">
       <strong>Transaction submitted</strong>
-      <Copyable value={vm.result} label="Copy transaction hash" />
+      <Copyable value={vm.result.hash} label="Copy transaction hash" />
     </div>
   {/if}
 

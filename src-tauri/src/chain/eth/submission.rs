@@ -1,8 +1,8 @@
-use std::future::pending;
+use std::{fmt, future::pending};
 
 use alloy::{consensus::TxEnvelope, primitives::B256};
 use alloy_provider::DynProvider;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::provider::broadcast_signed;
@@ -13,13 +13,19 @@ static SUBMISSION: Mutex<()> = Mutex::const_new(());
 enum Revoked {
     WalletLocked,
     RequestCancelled,
+    RequestExpired,
 }
 
 impl Revoked {
-    fn before_signing(&self) -> &'static str {
+    fn before_signing(&self) -> SubmissionError {
         match self {
-            Self::WalletLocked => "The wallet locked before signing",
-            Self::RequestCancelled => "WalletConnect request was cancelled before signing",
+            Self::WalletLocked => {
+                SubmissionError::Failed("The wallet locked before signing".into())
+            }
+            Self::RequestCancelled => {
+                SubmissionError::Failed("WalletConnect request was cancelled before signing".into())
+            }
+            Self::RequestExpired => SubmissionError::Expired,
         }
     }
 
@@ -27,8 +33,25 @@ impl Revoked {
         let reason = match self {
             Self::WalletLocked => "Wallet locked",
             Self::RequestCancelled => "WalletConnect request was cancelled",
+            Self::RequestExpired => "WalletConnect request expired",
         };
         format!("{reason}. Check transaction {hash} before retrying.")
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum SubmissionError {
+    Failed(String),
+    Expired,
+    Uncertain { hash: B256, message: String },
+}
+
+impl fmt::Display for SubmissionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failed(message) | Self::Uncertain { message, .. } => formatter.write_str(message),
+            Self::Expired => formatter.write_str("WalletConnect request expired before signing"),
+        }
     }
 }
 
@@ -37,39 +60,53 @@ impl Revoked {
 /// for the caller, such as the account to record in transaction history.
 pub(super) async fn submit_transaction<T>(
     access: &SessionAccess,
-    request: Option<&CancellationToken>,
+    request: Option<(&CancellationToken, Instant)>,
     sign: impl Future<Output = Result<(DynProvider, TxEnvelope, T), String>>,
-) -> Result<(B256, T), String> {
+    on_uncertain: impl FnOnce(B256),
+) -> Result<(B256, T), SubmissionError> {
     let _submission = tokio::select! {
         biased;
-        reason = revoked(access, request) => return Err(reason.before_signing().into()),
+        reason = revoked(access, request) => return Err(reason.before_signing()),
         lock = SUBMISSION.lock() => lock,
     };
     let (provider, signed, context) = tokio::select! {
         biased;
-        reason = revoked(access, request) => return Err(reason.before_signing().into()),
-        result = sign => result?,
+        reason = revoked(access, request) => return Err(reason.before_signing()),
+        result = sign => result.map_err(SubmissionError::Failed)?,
     };
     let hash = *signed.tx_hash();
-    let hash = tokio::select! {
+    let broadcast = tokio::select! {
         biased;
-        reason = revoked(access, request) => return Err(reason.after_signing(hash)),
-        result = broadcast_signed(&provider, signed) => result?,
+        reason = revoked(access, request) => Err(reason.after_signing(hash)),
+        result = broadcast_signed(&provider, signed) => result,
     };
-    Ok((hash, context))
+    match broadcast {
+        Ok(hash) => Ok((hash, context)),
+        Err(message) => {
+            on_uncertain(hash);
+            Err(SubmissionError::Uncertain { hash, message })
+        }
+    }
 }
 
-async fn revoked(access: &SessionAccess, request: Option<&CancellationToken>) -> Revoked {
-    let cancelled = async {
-        match request {
-            Some(request) => request.cancelled().await,
-            None => pending().await,
+async fn revoked(
+    access: &SessionAccess,
+    request: Option<(&CancellationToken, Instant)>,
+) -> Revoked {
+    let request_revoked = async {
+        let Some((cancelled, deadline)) = request else {
+            return pending().await;
+        };
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Revoked::RequestCancelled,
+            _ = tokio::time::sleep_until(deadline) => Revoked::RequestExpired,
         }
     };
     tokio::select! {
         biased;
         _ = access.cancelled() => Revoked::WalletLocked,
-        _ = cancelled => Revoked::RequestCancelled,
+        reason = request_revoked => reason,
     }
 }
 
@@ -94,16 +131,40 @@ mod tests {
         grant.cancel();
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            submit_transaction::<()>(&access, Some(&grant), async {
-                panic!("disconnected grant reached signing");
-            }),
+            submit_transaction::<()>(
+                &access,
+                Some((&grant, Instant::now() + Duration::from_secs(5))),
+                async {
+                    panic!("disconnected grant reached signing");
+                },
+                |_| panic!("disconnected grant reached broadcast"),
+            ),
         )
         .await
         .expect("revoked submission should leave the queue");
         assert_eq!(
-            result.unwrap_err(),
+            result.unwrap_err().to_string(),
             "WalletConnect request was cancelled before signing"
         );
+    }
+
+    #[tokio::test]
+    async fn expired_request_leaves_submission_queue_without_signing() {
+        let _busy = SUBMISSION.lock().await;
+        let access = SessionAccess::default();
+        let grant = CancellationToken::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            submit_transaction::<()>(
+                &access,
+                Some((&grant, Instant::now())),
+                async { panic!("expired request reached signing") },
+                |_| panic!("expired request reached broadcast"),
+            ),
+        )
+        .await
+        .expect("expired submission should leave the queue");
+        assert!(matches!(result, Err(SubmissionError::Expired)));
     }
 
     #[tokio::test]
@@ -116,18 +177,24 @@ mod tests {
             .unwrap();
         let signed = TxEnvelope::Eip1559(tx.into_signed(signature));
         let expected = *signed.tx_hash();
-        let error = submit_transaction(&access, Some(&grant), async {
-            let provider = RootProvider::new_http("http://127.0.0.1:1".parse().unwrap()).erased();
-            grant.cancel();
-            Ok((provider, signed, ()))
-        })
+        let mut remembered = None;
+        let error = submit_transaction(
+            &access,
+            Some((&grant, Instant::now() + Duration::from_secs(5))),
+            async {
+                let provider =
+                    RootProvider::new_http("http://127.0.0.1:1".parse().unwrap()).erased();
+                grant.cancel();
+                Ok((provider, signed, ()))
+            },
+            |hash| {
+                assert!(SUBMISSION.try_lock().is_err());
+                remembered = Some(hash);
+            },
+        )
         .await
         .unwrap_err();
-        assert_eq!(
-            error,
-            format!(
-                "WalletConnect request was cancelled. Check transaction {expected} before retrying."
-            )
-        );
+        assert!(matches!(error, SubmissionError::Uncertain { hash, .. } if hash == expected));
+        assert_eq!(remembered, Some(expected));
     }
 }

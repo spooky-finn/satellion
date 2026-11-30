@@ -1,0 +1,240 @@
+use alloy::{
+    primitives::{Address, TxKind, U256, hex, keccak256},
+    providers::Provider,
+    rpc::types::TransactionRequest,
+    sol,
+    sol_types::SolCall,
+};
+use alloy_provider::DynProvider;
+
+use super::{
+    WalletConnectReview,
+    across::validate_deposit,
+    assets::{token_amount, token_info},
+};
+
+sol! {
+    function approve(address spender, uint256 value);
+    function transfer(address recipient, uint256 value);
+}
+
+pub(super) async fn review_transaction(
+    provider: &DynProvider,
+    tx: &TransactionRequest,
+    review: &mut WalletConnectReview,
+    chain: u32,
+    address: Address,
+) -> Result<(), String> {
+    let Some(TxKind::Call(target)) = tx.to else {
+        return Err("The transaction requires a recipient".into());
+    };
+    let input = tx.input.input().expect("normalized calldata");
+    let value = tx.value.unwrap_or_default();
+    review.target = Some(target.to_checksum(None));
+    if let Some(deposit) = validate_deposit(chain, target, input, value, address)? {
+        review.title = "Bridge via Across".into();
+        review.fields.extend(deposit.review_fields());
+        return Ok(());
+    }
+    if token_info(chain, target).is_some()
+        && review_known_token_call(review, chain, target, input, value)?
+    {
+        return Ok(());
+    }
+
+    let code = provider
+        .get_code_at(target)
+        .await
+        .map_err(|_| "Could not check the transaction recipient")?;
+    if code.is_empty() {
+        if !input.is_empty() {
+            return Err(
+                "The transaction includes calldata but the destination has no deployed code".into(),
+            );
+        }
+        review.title = "Send ETH".into();
+        return Ok(());
+    }
+
+    review_unrecognized_call(review, input);
+    Ok(())
+}
+
+fn decode_canonical<C: SolCall>(input: &[u8]) -> Option<C> {
+    let call = C::abi_decode_validate(input).ok()?;
+    (call.abi_encode() == input).then_some(call)
+}
+
+fn review_known_token_call(
+    review: &mut WalletConnectReview,
+    chain: u32,
+    target: Address,
+    input: &[u8],
+    eth_value: U256,
+) -> Result<bool, String> {
+    match input.get(..4) {
+        Some(selector)
+            if selector == approveCall::SELECTOR || selector == transferCall::SELECTOR => {}
+        _ => return Ok(false),
+    }
+    if !eth_value.is_zero() {
+        return Err("This ERC-20 call cannot include an ETH payment".into());
+    }
+    if input.starts_with(&approveCall::SELECTOR) {
+        let call = decode_canonical::<approveCall>(input)
+            .ok_or("Invalid or noncanonical approval calldata")?;
+        review.title = "Approve ERC-20 allowance".into();
+        review.spender = Some(call.spender.to_checksum(None));
+        review.allowance = Some(if call.value == U256::MAX {
+            "Unlimited".into()
+        } else {
+            token_amount(chain, target, call.value)
+        });
+    } else {
+        let call = decode_canonical::<transferCall>(input)
+            .ok_or("Invalid or noncanonical transfer calldata")?;
+        review.title = "Transfer ERC-20 token".into();
+        review.fields.extend([
+            ("Recipient".into(), call.recipient.to_checksum(None)),
+            ("Amount".into(), token_amount(chain, target, call.value)),
+        ]);
+    }
+    Ok(true)
+}
+
+fn review_unrecognized_call(review: &mut WalletConnectReview, input: &[u8]) {
+    review.title = "Review unrecognized contract call".into();
+    review.warn("Token movements and permission changes can differ from the preview. Contracts can omit or forge events.");
+    // ERC-20 and ERC-721 share approve(address,uint256). The calldata alone
+    // establishes neither the standard nor the effects of an unknown contract.
+    if input.starts_with(&approveCall::SELECTOR)
+        && let Some(call) = decode_canonical::<approveCall>(input)
+    {
+        review.fields.extend([
+            (
+                "Possible spender or operator".into(),
+                call.spender.to_checksum(None),
+            ),
+            ("Raw amount or token ID".into(), call.value.to_string()),
+        ]);
+    }
+    if let Some(selector) = input.get(..4) {
+        review
+            .fields
+            .push(("Function selector".into(), hex::encode_prefixed(selector)));
+    }
+    review
+        .fields
+        .push(("Calldata size".into(), format!("{} bytes", input.len())));
+    review
+        .fields
+        .push(("Calldata Keccak-256".into(), keccak256(input).to_string()));
+    if !input.is_empty() {
+        review.details = Some(hex::encode_prefixed(input));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::{
+        primitives::{Bytes, address},
+        providers::RootProvider,
+        rpc::types::TransactionInput,
+    };
+    use alloy_node_bindings::Anvil;
+    use alloy_provider::ext::AnvilApi;
+
+    use super::*;
+    use crate::eth::config::EthereumConfig;
+
+    #[tokio::test]
+    async fn walletconnect_reviews_unknown_approval_without_assuming_token_standard() {
+        let address = address!("1000000000000000000000000000000000000000");
+        let target = address!("2000000000000000000000000000000000000000");
+        let call = approveCall {
+            spender: address,
+            value: U256::from(7),
+        };
+        let tx = TransactionRequest::default()
+            .to(target)
+            .input(TransactionInput::new(call.abi_encode().into()));
+        let anvil = Anvil::new()
+            .path(EthereumConfig::default().anvil_bin())
+            .spawn();
+        let provider =
+            RootProvider::<alloy::network::Ethereum>::new_http(anvil.endpoint_url()).erased();
+        provider
+            .anvil_set_code(target, Bytes::from_static(&[0]))
+            .await
+            .unwrap();
+        let mut review = WalletConnectReview::default();
+        review_transaction(&provider, &tx, &mut review, 1, address)
+            .await
+            .unwrap();
+        assert_eq!(review.title, "Review unrecognized contract call");
+        assert!(
+            review
+                .warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("can differ from the preview"))
+        );
+        assert!(review.spender.is_none());
+        assert!(review.allowance.is_none());
+        assert!(review.fields.contains(&(
+            "Possible spender or operator".into(),
+            "0x1000000000000000000000000000000000000000".into()
+        )));
+        assert!(
+            review
+                .fields
+                .contains(&("Raw amount or token ID".into(), "7".into()))
+        );
+        assert!(
+            review
+                .fields
+                .contains(&("Function selector".into(), "0x095ea7b3".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn walletconnect_reviews_known_token_transfer_with_recipient_and_amount() {
+        let sender = address!("1000000000000000000000000000000000000000");
+        let recipient = address!("2000000000000000000000000000000000000000");
+        let token = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let mut calldata = vec![0xa9, 0x05, 0x9c, 0xbb];
+        calldata.extend([0; 12]);
+        calldata.extend(recipient.as_slice());
+        calldata.extend(U256::from(1_234_567).to_be_bytes::<32>());
+
+        let tx = TransactionRequest::default()
+            .to(token)
+            .input(TransactionInput::new(calldata.clone().into()));
+        let provider = RootProvider::<alloy::network::Ethereum>::new_http(
+            "http://127.0.0.1:1".parse().unwrap(),
+        )
+        .erased();
+        let mut review = WalletConnectReview::default();
+        review_transaction(&provider, &tx, &mut review, 1, sender)
+            .await
+            .unwrap();
+        assert_eq!(review.title, "Transfer ERC-20 token");
+        assert!(review.warning.is_none());
+        assert!(
+            review
+                .fields
+                .contains(&("Recipient".into(), recipient.to_string()))
+        );
+        assert!(review.fields.contains(&(
+            "Amount".into(),
+            "1.234567 USDC (0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48)".into(),
+        )));
+
+        calldata.push(0);
+        let malformed = tx.input(TransactionInput::new(calldata.into()));
+        assert!(
+            review_transaction(&provider, &malformed, &mut review, 1, sender)
+                .await
+                .is_err_and(|error| error.contains("transfer calldata"))
+        );
+    }
+}

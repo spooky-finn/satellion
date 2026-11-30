@@ -10,8 +10,8 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use super::{
-    WalletConnectConfig, WalletConnectConfigChange, WalletConnectGrant, WalletConnectRequest,
-    WalletConnectReview, WalletConnectState, active_address,
+    WalletConnectConfig, WalletConnectConfigChange, WalletConnectGrant, WalletConnectOutcome,
+    WalletConnectRequest, WalletConnectReview, WalletConnectState, active_address,
     approval::approve_request,
     now,
     request::{Action, PreparedRequest, prepare_request},
@@ -35,6 +35,8 @@ fn grant(topic: &str, address: Address, methods: &[&str]) -> WalletConnectGrant 
     serde_json::from_value(json!({
         "topic": topic,
         "address": address,
+        "origin": "https://swap.example",
+        "verified": true,
         "chains": [{"id": 1, "methods": methods}],
     }))
     .unwrap()
@@ -120,6 +122,7 @@ fn walletconnect_grant_replacement_discards_stale_requests() {
     let request: WalletConnectRequest = serde_json::from_value(json!({
         "topic": topic,
         "id": "2",
+        "handle": "2".repeat(32),
         "chain": 1,
         "method": "personal_sign",
         "params_json": "[]",
@@ -139,7 +142,7 @@ fn walletconnect_grant_replacement_discards_stale_requests() {
         .unwrap();
     let original = state.begin_request(&request, SPENDER, 1).unwrap();
     let claim = |state: &mut WalletConnectState| {
-        state.claim_approval(&topic, &request.id, &settings, access.clone(), 1)
+        state.claim_approval(&request.handle, &settings, access.clone(), 1)
     };
     assert_eq!(
         claim(&mut state).err().as_deref(),
@@ -154,14 +157,14 @@ fn walletconnect_grant_replacement_discards_stale_requests() {
     let replacement = state.begin_request(&request, SPENDER, 1).unwrap();
     assert!(state.finish_request(&original, Ok(prepared())).is_err());
     state.finish_request(&replacement, Ok(prepared())).unwrap();
-    let approval = claim(&mut state).unwrap();
+    let approval = claim(&mut state).unwrap().unwrap();
     assert!(claim(&mut state).is_err());
-    let signed = state.take_confirmation(&approval).unwrap();
-    assert!(!signed.is_cancelled());
-    assert!(state.take_confirmation(&approval).is_none());
+    assert!(state.consume_confirmation(&approval));
+    assert!(!approval.cancelled.is_cancelled());
+    assert!(!state.consume_confirmation(&approval));
     assert!(state.begin_request(&request, SPENDER, 1).is_err());
-    state.disconnect(&topic);
-    assert!(signed.is_cancelled());
+    state.reject(&request.handle);
+    assert!(approval.cancelled.is_cancelled());
 }
 
 #[test]
@@ -170,10 +173,11 @@ fn walletconnect_expired_approval_cannot_consume_reused_request_id() {
     let settings = WalletConnectConfig::from(&config);
     let access = SessionAccess::default();
     let topic = "1".repeat(64);
-    let request = |expires_at| {
+    let request = |expires_at, handle: &str| {
         serde_json::from_value(json!({
             "topic": topic,
             "id": "2",
+            "handle": handle,
             "chain": 1,
             "method": "personal_sign",
             "params_json": "[]",
@@ -185,28 +189,42 @@ fn walletconnect_expired_approval_cannot_consume_reused_request_id() {
     state
         .authorize(grant(&topic, SPENDER, &["personal_sign"]), SPENDER)
         .unwrap();
-    let mut prepare_and_claim = |expires_at, now| {
+    let prepare = |state: &mut WalletConnectState, expires_at, now, handle| {
         let preparation = state
-            .begin_request(&request(expires_at), SPENDER, now)
+            .begin_request(&request(expires_at, handle), SPENDER, now)
             .unwrap();
         let prepared = PreparedRequest {
             action: Action::Message(Bytes::from_static(b"Review this message")),
             review: WalletConnectReview::default(),
         };
         state.finish_request(&preparation, Ok(prepared)).unwrap();
-        state
-            .claim_approval(&topic, "2", &settings, access.clone(), now)
-            .unwrap()
     };
 
-    let expired = prepare_and_claim(120, 1);
-    let replacement = prepare_and_claim(240, 120);
+    let old_handle = "1".repeat(32);
+    let new_handle = "2".repeat(32);
+    prepare(&mut state, 120, 1, &old_handle);
+    let expired = state
+        .claim_approval(&old_handle, &settings, access.clone(), 1)
+        .unwrap()
+        .unwrap();
+    prepare(&mut state, 240, 120, &new_handle);
     assert!(expired.cancelled.is_cancelled());
-    assert!(state.take_confirmation(&expired).is_none());
+    assert!(!state.consume_confirmation(&expired));
+    state.finish_approval(&expired);
+    state.reject(&old_handle);
+    assert!(
+        state
+            .claim_approval(&old_handle, &settings, access.clone(), 120)
+            .is_err()
+    );
+    let replacement = state
+        .claim_approval(&new_handle, &settings, access, 120)
+        .unwrap()
+        .unwrap();
     assert!(!replacement.cancelled.is_cancelled());
-    state.reject(&topic, "2");
+    state.reject(&new_handle);
     assert!(replacement.cancelled.is_cancelled());
-    assert!(state.take_confirmation(&replacement).is_none());
+    assert!(!state.consume_confirmation(&replacement));
 }
 
 #[tokio::test]
@@ -270,8 +288,10 @@ async fn approves_exact_contract_call_once_on_anvil() {
     let request: WalletConnectRequest = serde_json::from_value(json!({
         "topic": topic,
         "id": "2",
+        "handle": "2".repeat(32),
         "chain": 1,
         "method": "eth_sendTransaction",
+        "verified_origin": "https://swap.example",
         "params_json": json!([{
             "from": address, "to": TOKEN, "data": Bytes::from(calldata),
         }]).to_string(),
@@ -290,6 +310,15 @@ async fn approves_exact_contract_call_once_on_anvil() {
     };
     let config = Mutex::new(config);
 
+    let mut wrong_origin = request;
+    wrong_origin.verified_origin = Some("https://unrelated.example".into());
+    assert!(
+        prepare_request(&wrong_origin, &config, &sk)
+            .await
+            .is_err_and(|error| error.contains("domain changed"))
+    );
+    let mut request = wrong_origin;
+    request.verified_origin = Some("https://swap.example".into());
     let review = prepare_request(&request, &config, &sk).await.unwrap();
     assert_eq!(review.spender, Some(SPENDER.to_string()));
     assert!(
@@ -300,32 +329,36 @@ async fn approves_exact_contract_call_once_on_anvil() {
             .starts_with("0.000250 USDC")
     );
     assert!(review.fee_eth.is_some());
-    async fn unexpected_confirmation(_: &Approval) -> Result<(), String> {
+    async fn unexpected_confirmation(_: &Approval) -> Result<bool, String> {
         panic!("unexpected confirmation prompt");
     }
     assert!(
-        approve_request(&topic, "3", &config, &sk, unexpected_confirmation)
+        approve_request(&"3".repeat(32), &config, &sk, unexpected_confirmation)
             .await
             .is_err()
     );
-    let hash = approve_request(&topic, &request.id, &config, &sk, async |approval| {
+    let hash = approve_request(&request.handle, &config, &sk, async |approval| {
         assert!(
-            approve_request(&topic, &request.id, &config, &sk, unexpected_confirmation)
+            approve_request(&request.handle, &config, &sk, unexpected_confirmation)
                 .await
                 .is_err()
         );
-        let description = approval
-            .prepared
-            .review
-            .description(approval.address, approval.chain);
+        let description = approval.description();
         assert!(description.contains("Allowance: 0.000250 USDC"));
-        approval.ensure_active()
+        assert!(
+            description
+                .contains("Requesting dApp: https://swap.example (verified by WalletConnect)")
+        );
+        approval.ensure_active()?;
+        Ok(true)
     })
     .await
-    .unwrap()
     .unwrap();
+    let WalletConnectOutcome::Submitted { hash } = hash else {
+        panic!("expected submitted transaction");
+    };
     assert!(
-        approve_request(&topic, &request.id, &config, &sk, unexpected_confirmation)
+        approve_request(&request.handle, &config, &sk, unexpected_confirmation)
             .await
             .is_err()
     );
@@ -368,11 +401,129 @@ async fn approves_exact_contract_call_once_on_anvil() {
         U256::from(1_000_000_000_000_000u64),
     );
 
-    let message_bytes = Bytes::from_static(b"WalletConnect approval test");
-    let message = |id| {
+    let router = address!("3000000000000000000000000000000000000000");
+    let calldata = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef, 0x01]);
+    let contract_call = |id: &str, data: &Bytes| {
         serde_json::from_value(json!({
             "topic": topic,
             "id": id,
+            "handle": id.repeat(32 / id.len()),
+            "chain": 1,
+            "method": "eth_sendTransaction",
+            "params_json": json!([{
+                "from": address, "to": router, "data": data, "value": "0x7",
+            }]).to_string(),
+            "expires_at": now() + 120,
+        }))
+        .unwrap()
+    };
+    assert!(
+        prepare_request(&contract_call("6", &calldata), &config, &sk)
+            .await
+            .is_err()
+    );
+    // A deployed contract can still reject the proposed call.
+    provider
+        .anvil_set_code(router, Bytes::from_static(&[0x60, 0, 0x60, 0, 0xfd]))
+        .await
+        .unwrap();
+    assert!(
+        prepare_request(&contract_call("7", &calldata), &config, &sk)
+            .await
+            .is_err_and(|error| error.contains("RPC could not simulate"))
+    );
+
+    // This payable contract stores the actual CALLVALUE in slot zero.
+    provider
+        .anvil_set_code(router, Bytes::from_static(&[0x34, 0x60, 0, 0x55, 0]))
+        .await
+        .unwrap();
+    let review = prepare_request(&contract_call("8", &Bytes::new()), &config, &sk)
+        .await
+        .unwrap();
+    assert_eq!(
+        review.target.as_deref(),
+        Some("0x3000000000000000000000000000000000000000")
+    );
+    let rejected = approve_request(&"8".repeat(32), &config, &sk, async |_| Ok(false)).await;
+    assert_eq!(rejected.unwrap(), WalletConnectOutcome::Rejected);
+    assert_eq!(provider.get_balance(router).await.unwrap(), U256::ZERO);
+
+    let call = contract_call("9", &calldata);
+    let review = prepare_request(&call, &config, &sk).await.unwrap();
+    assert_eq!(review.details.as_deref(), Some("0xdeadbeef01"));
+    assert_eq!(review.value_eth.as_deref(), Some("0.000000000000000007"));
+    assert!(review.fee_eth.is_some());
+    assert!(
+        review
+            .fields
+            .iter()
+            .any(|(label, _)| label.starts_with("Simulat"))
+    );
+    let outcome = approve_request(&call.handle, &config, &sk, async |approval| {
+        let description = approval.description();
+        assert!(description.contains("Token movements and permission changes"));
+        assert!(description.contains("Function selector: 0xdeadbeef"));
+        assert!(description.contains("Calldata Keccak-256: 0x8c4f5adf324091d1f71bcb1bcaf7561e8259c9e8ec0ce8b997dc50f7bcfaeb71"));
+        assert!(!description.contains("0xdeadbeef01"));
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    let WalletConnectOutcome::Submitted { hash } = outcome else {
+        panic!("expected submitted contract call");
+    };
+    provider.anvil_mine(Some(1), None).await.unwrap();
+    assert!(
+        provider
+            .get_transaction_receipt(hash.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .status()
+    );
+    assert_eq!(
+        provider.get_storage_at(router, U256::ZERO).await.unwrap(),
+        U256::from(7)
+    );
+
+    let matching_tx = parse_transaction(
+        &json!({
+            "from": address, "to": router, "data": calldata, "value": "0x7"
+        }),
+        address,
+        1,
+    )
+    .unwrap();
+    let intent = super::retry::TransactionIntent::new(1, address, &matching_tx).unwrap();
+    intent.remember_broadcast(hash.parse().unwrap());
+    let review = prepare_request(&contract_call("10", &calldata), &config, &sk)
+        .await
+        .unwrap();
+    assert!(
+        review
+            .fields
+            .contains(&("Previous broadcast hash".into(), hash))
+    );
+    assert!(
+        review
+            .warning
+            .unwrap()
+            .contains("previous matching transaction")
+    );
+    assert_eq!(
+        approve_request(&"10".repeat(16), &config, &sk, async |_| Ok(false))
+            .await
+            .unwrap(),
+        WalletConnectOutcome::Rejected,
+    );
+
+    let message_bytes = Bytes::from_static(b"WalletConnect approval test");
+    let message = |id: &str| {
+        serde_json::from_value(json!({
+            "topic": topic,
+            "id": id,
+            "handle": id.repeat(32),
             "chain": 1,
             "method": "personal_sign",
             "params_json": json!([message_bytes, address]).to_string(),
@@ -381,30 +532,30 @@ async fn approves_exact_contract_call_once_on_anvil() {
         .unwrap()
     };
     prepare_request(&message("3"), &config, &sk).await.unwrap();
-    let rejected = approve_request(&topic, "3", &config, &sk, async |_| {
-        Err("User rejected the wallet action".into())
-    })
-    .await;
-    assert_eq!(rejected.unwrap_err(), "User rejected the wallet action");
+    let rejected = approve_request(&"3".repeat(32), &config, &sk, async |_| Ok(false)).await;
+    assert_eq!(rejected.unwrap(), WalletConnectOutcome::Rejected);
 
     prepare_request(&message("4"), &config, &sk).await.unwrap();
-    let result = approve_request(&topic, "4", &config, &sk, async |approval| {
-        approval.ensure_active()
+    let result = approve_request(&"4".repeat(32), &config, &sk, async |approval| {
+        approval.ensure_active()?;
+        Ok(true)
     })
     .await
-    .unwrap()
     .unwrap();
-    let signature: Signature = result.parse().unwrap();
+    let WalletConnectOutcome::Signature { signature } = result else {
+        panic!("expected signature");
+    };
+    let signature: Signature = signature.parse().unwrap();
     assert_eq!(
         signature.recover_address_from_msg(&message_bytes).unwrap(),
         address
     );
 
     prepare_request(&message("5"), &config, &sk).await.unwrap();
-    let interrupted = approve_request(&topic, "5", &config, &sk, async |approval| {
+    let interrupted = approve_request(&"5".repeat(32), &config, &sk, async |approval| {
         revocation.revoke();
         assert!(approval.ensure_active().is_err());
-        Ok(())
+        Ok(true)
     })
     .await;
     assert!(interrupted.is_err());

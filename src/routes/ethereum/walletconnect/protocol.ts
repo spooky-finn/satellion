@@ -37,6 +37,7 @@ export interface Request {
 export interface RpcError {
   code: number
   message: string
+  data?: string
 }
 
 const now = () => Math.floor(Date.now() / 1000)
@@ -137,15 +138,14 @@ export async function build_proposal(
 }
 
 export function request_payload(
-  { event, chain }: Request,
+  { event, chain, peer }: Request,
   session_expiry: number,
+  request_expiry: number,
+  handle: string,
 ): WalletConnectRequest {
   const request = event.params.request
   const received_at = now()
-  const expires_at = Math.min(
-    request.expiryTimestamp ?? received_at + 300,
-    session_expiry,
-  )
+  const expires_at = Math.min(request_expiry, session_expiry)
   if (
     !Number.isInteger(expires_at) ||
     expires_at <= received_at ||
@@ -156,7 +156,9 @@ export function request_payload(
   return {
     topic: event.topic,
     id: String(event.id),
+    handle,
     chain,
+    verified_origin: peer.verified ? peer.origin : null,
     method: request.method,
     params_json: JSON.stringify(request.params ?? []),
     expires_at,

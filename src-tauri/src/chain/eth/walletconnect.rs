@@ -10,17 +10,23 @@ use crate::{
     utils,
 };
 
+mod across;
 mod approval;
+mod assets;
+mod effects;
 mod request;
+mod retry;
 mod review;
 mod settings;
 mod state;
+mod transaction_review;
 mod transactions;
 mod typed_data;
 
 #[cfg(test)]
 mod tests;
 
+pub use approval::WalletConnectOutcome;
 pub use request::WalletConnectRequest;
 pub use review::WalletConnectReview;
 pub(crate) use settings::WalletConnectConfig;
@@ -75,13 +81,9 @@ pub async fn walletconnect_prepare(
 
 #[specta::specta]
 #[tauri::command]
-pub async fn walletconnect_reject(
-    topic: String,
-    id: String,
-    sk: State<'_, SK>,
-) -> Result<(), String> {
+pub async fn walletconnect_reject(handle: String, sk: State<'_, SK>) -> Result<(), String> {
     if let Ok(session) = sk.lock().await.unexpired_session() {
-        session.walletconnect.reject(&topic, &id);
+        session.walletconnect.reject(&handle);
     }
     Ok(())
 }
@@ -89,22 +91,39 @@ pub async fn walletconnect_reject(
 #[specta::specta]
 #[tauri::command]
 pub async fn walletconnect_approve(
-    topic: String,
-    id: String,
+    handle: String,
     app: AppHandle,
     config: State<'_, Mutex<Config>>,
     sk: State<'_, SK>,
-) -> Result<Option<String>, String> {
-    approval::approve_request(&topic, &id, &config, &sk, async |approval| {
+) -> Result<WalletConnectOutcome, String> {
+    approval::approve_request(&handle, &config, &sk, async |approval| {
         let review = &approval.prepared.review;
-        native_approval::confirm(
+        if !native_approval::confirm(
             &app,
             &review.title,
-            &review.description(approval.address, approval.chain),
-            "Approve",
+            &approval.description(),
+            if review.warning.is_some() {
+                "Continue"
+            } else {
+                "Approve"
+            },
             || approval.ensure_active(),
         )
-        .await
+        .await?
+        {
+            return Ok(false);
+        }
+        if let Some(warning) = &review.warning {
+            return native_approval::confirm(
+                &app,
+                "Acknowledge transaction risk",
+                &format!("Requesting dApp: {}\n{warning}", approval.peer.display()),
+                "Accept risk and approve",
+                || approval.ensure_active(),
+            )
+            .await;
+        }
+        Ok(true)
     })
     .await
 }

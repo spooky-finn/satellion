@@ -101,17 +101,17 @@ async walletconnectPrepare(request: WalletConnectRequest) : Promise<Result<Walle
     else return { status: "error", error: e  as any };
 }
 },
-async walletconnectReject(topic: string, id: string) : Promise<Result<null, string>> {
+async walletconnectReject(handle: string) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("walletconnect_reject", { topic, id }) };
+    return { status: "ok", data: await TAURI_INVOKE("walletconnect_reject", { handle }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
 },
-async walletconnectApprove(topic: string, id: string) : Promise<Result<string | null, string>> {
+async walletconnectApprove(handle: string) : Promise<Result<WalletConnectOutcome, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("walletconnect_approve", { topic, id }) };
+    return { status: "ok", data: await TAURI_INVOKE("walletconnect_approve", { handle }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -140,9 +140,10 @@ export type TransferRequest = { token_address: string; amount: string; recipient
 export type WalletBalance = { wei: string; tokens: TokenBalance[] }
 export type WalletConnectChain = { id: number; name: string }
 export type WalletConnectChainGrant = { id: number; methods: string[] }
-export type WalletConnectGrant = { topic: string; address: string; chains: WalletConnectChainGrant[] }
-export type WalletConnectRequest = { topic: string; id: string; chain: number; method: string; params_json: string; expires_at: number }
-export type WalletConnectReview = { title: string; target: string | null; value_eth: string | null; fee_eth: string | null; spender: string | null; allowance: string | null; details: string | null; switch_chain: number | null; fields: ([string, string])[] }
+export type WalletConnectGrant = { topic: string; address: string; origin: string | null; verified: boolean; chains: WalletConnectChainGrant[] }
+export type WalletConnectOutcome = { kind: "rejected" } | { kind: "expired" } | { kind: "signature"; signature: string } | { kind: "chain_switched"; chain: number } | { kind: "submitted"; hash: string } | { kind: "broadcast_uncertain"; hash: string; message: string }
+export type WalletConnectRequest = { topic: string; id: string; handle: string; chain: number; method: string; verified_origin: string | null; params_json: string; expires_at: number }
+export type WalletConnectReview = { title: string; warning: string | null; target: string | null; value_eth: string | null; fee_eth: string | null; spender: string | null; allowance: string | null; details: string | null; switch_chain: number | null; fields: ([string, string])[] }
 export type WalletConnectSettings = { project_id: string; disabled_reason: string | null; chains: WalletConnectChain[]; methods: string[] }
 
 /** tauri-specta globals **/

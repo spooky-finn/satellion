@@ -166,7 +166,7 @@ impl TxBuilder {
         };
         let transfer_builder = self
             .transfer_builder_factory
-            .create_builder(&req.token.symbol);
+            .create_builder(req.token.address);
         let tx_base = transfer_builder.build_transaction(&req, &ctx).await?;
         let Build {
             transaction,
@@ -389,10 +389,11 @@ impl BalanceChecker for TransferBuilderType {
 pub struct TransferBuilderFactory;
 
 impl TransferBuilderFactory {
-    pub fn create_builder(&self, token_symbol: &str) -> TransferBuilderType {
-        match token_symbol.to_uppercase().as_str() {
-            "ETH" => TransferBuilderType::Ether(EtherTransferBuilder),
-            _ => TransferBuilderType::Token(TokenTransferBuilder {}),
+    pub fn create_builder(&self, token_address: Address) -> TransferBuilderType {
+        if token_address == ETH.address {
+            TransferBuilderType::Ether(EtherTransferBuilder)
+        } else {
+            TransferBuilderType::Token(TokenTransferBuilder {})
         }
     }
 }
@@ -554,6 +555,15 @@ mod tests {
         }
     }
     const ESTIMATED_GAS: u64 = 21000u64;
+
+    #[test]
+    fn erc20_with_eth_symbol_uses_token_builder() {
+        let token = Token::new(USDT.address, "ETH".into(), 6);
+        assert!(matches!(
+            TransferBuilderFactory.create_builder(token.address),
+            TransferBuilderType::Token(_)
+        ));
+    }
 
     struct TestContext {
         provider: DynProvider,

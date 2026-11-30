@@ -198,17 +198,23 @@ pub async fn execute_transfer(
     let mut builder = builder.try_lock().map_err(|e| e.to_string())?;
     let (sender, details) = builder.review_pending()?;
     let access = sk.lock().await.unexpired_session()?.access().clone();
-    if let Err(error) =
-        native_approval::confirm(&app, "Send Ethereum transaction", &details, "Send", || {
-            if access.is_cancelled() {
-                return Err("The wallet locked before approval".into());
-            }
-            Ok(())
-        })
-        .await
+    match native_approval::confirm(&app, "Send Ethereum transaction", &details, "Send", || {
+        if access.is_cancelled() {
+            return Err("The wallet locked before approval".into());
+        }
+        Ok(())
+    })
+    .await
     {
-        builder.discard_pending();
-        return Err(error);
+        Ok(true) => {}
+        Ok(false) => {
+            builder.discard_pending();
+            return Err("User rejected the wallet action".into());
+        }
+        Err(error) => {
+            builder.discard_pending();
+            return Err(error);
+        }
     }
     let (hash, (wallet_name, account)) =
         submit_transfer(&mut builder, sender, &sk, &access).await?;
@@ -253,22 +259,28 @@ pub(super) async fn submit_transfer(
     sk: &SK,
     access: &SessionAccess,
 ) -> Result<(B256, (String, AccountIndex)), String> {
-    submit_transaction(access, None, async {
-        let nonce = builder.pending_nonce(sender).await?;
-        let (signed, context) = sk.lock().await.with_current_session(access, |session| {
-            let key = session.wallet.eth.prk()?;
-            let signed = builder.sign_pending_tx(key.expose(), nonce)?;
-            Ok((
-                signed,
-                (
-                    session.wallet.name.clone(),
-                    session.wallet.eth.active_account,
-                ),
-            ))
-        })?;
-        Ok((builder.provider().clone(), signed, context))
-    })
+    submit_transaction(
+        access,
+        None,
+        async {
+            let nonce = builder.pending_nonce(sender).await?;
+            let (signed, context) = sk.lock().await.with_current_session(access, |session| {
+                let key = session.wallet.eth.prk()?;
+                let signed = builder.sign_pending_tx(key.expose(), nonce)?;
+                Ok((
+                    signed,
+                    (
+                        session.wallet.name.clone(),
+                        session.wallet.eth.active_account,
+                    ),
+                ))
+            })?;
+            Ok((builder.provider().clone(), signed, context))
+        },
+        |_| {},
+    )
     .await
+    .map_err(|error| error.to_string())
 }
 
 #[specta]
