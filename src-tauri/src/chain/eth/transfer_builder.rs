@@ -571,18 +571,25 @@ impl BalanceChecker for TokenTransferBuilder {
 #[cfg(test)]
 mod tests {
     use alloy::{
-        primitives::utils::{parse_ether, parse_units},
+        primitives::{
+            B256,
+            utils::{parse_ether, parse_units},
+        },
         providers::ProviderBuilder,
-        signers::k256::ecdsa::SigningKey,
     };
-    use alloy_provider::{PendingTransactionConfig, ext::AnvilApi};
-    use alloy_signer_local::LocalSigner;
+    use alloy_provider::{PendingTransactionBuilder, ext::AnvilApi};
 
     use super::*;
     use crate::eth::{
         config::EthereumConfig,
         constants::{ETH, USDT},
     };
+
+    alloy::sol!(
+        #[sol(rpc)]
+        TransferToken,
+        "tests/mocks/TransferToken.json"
+    );
 
     fn get_estimator() -> Eip1559Estimation {
         Eip1559Estimation {
@@ -635,38 +642,18 @@ mod tests {
     #[tokio::test]
     async fn ordinary_review_uses_amount_and_recipient_from_signed_token_calldata() {
         use crate::eth::erc20_retriver::Erc20Contract::transferCall;
-        use alloy::{
-            consensus::Transaction, primitives::Bytes, providers::RootProvider,
-            rpc::types::TransactionInput, sol_types::SolCall,
-        };
-        let anvil = alloy_node_bindings::Anvil::new()
-            .path(EthereumConfig::default().anvil_bin())
-            .chain_id(1)
-            .spawn();
-        let provider =
-            RootProvider::<alloy::network::Ethereum>::new_http(anvil.endpoint_url()).erased();
-        let signer = PrivateKeySigner::random();
-        let sender = signer.address();
+        use alloy::{consensus::Transaction, rpc::types::TransactionInput, sol_types::SolCall};
+        let TestContext {
+            alice,
+            token,
+            mut builder,
+            ..
+        } = test_context("1", "10").await;
+        let sender = alice.address();
         let recipient = Address::repeat_byte(0xab);
-        provider
-            .anvil_set_balance(sender, U256::from(10).pow(U256::from(18)))
-            .await
-            .unwrap();
-        // Return an ample token balance to the builder's balanceOf call.
-        provider
-            .anvil_set_code(
-                USDT.address,
-                Bytes::from_static(&[
-                    0x63, 0xff, 0xff, 0xff, 0xff, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
-                ]),
-            )
-            .await
-            .unwrap();
-        provider.anvil_mine(Some(1), None).await.unwrap();
-        let mut builder = TxBuilder::new(provider);
         builder
             .create_transfer(TransferPayload {
-                token: USDT.clone(),
+                token,
                 raw_amount: "1.234567".into(),
                 sender,
                 recipient,
@@ -684,7 +671,7 @@ mod tests {
         builder.pending.as_mut().unwrap().0.input =
             TransactionInput::new(different.abi_encode().into());
         let (_, details) = builder.review_pending().unwrap();
-        let signed = builder.sign_pending_tx(&signer, 0).unwrap();
+        let signed = builder.sign_pending_tx(&alice, 0).unwrap();
         let call = transferCall::abi_decode_validate(signed.input()).unwrap();
         assert_eq!(call._to, different._to);
         assert_eq!(call._value, U256::from(7654321));
@@ -696,44 +683,47 @@ mod tests {
     struct TestContext {
         provider: DynProvider,
         ctx: TransferContext,
-        alice: LocalSigner<SigningKey>,
-        bob: LocalSigner<SigningKey>,
+        alice: PrivateKeySigner,
+        bob: PrivateKeySigner,
         token: Token,
         builder: TxBuilder,
     }
 
-    async fn test_context(alice_balance: &str) -> TestContext {
-        let config = EthereumConfig::default();
-        let fork_url =
-            std::env::var("SATELLION_TEST_ETH_RPC_URL").unwrap_or(config.rpc_url.clone());
+    async fn test_context(alice_eth: &str, alice_tokens: &str) -> TestContext {
         let provider = ProviderBuilder::new()
-            .connect_anvil_with_config(|anvil| {
+            .connect_anvil_with_wallet_and_config(|anvil| {
                 anvil
-                    .fork(fork_url)
-                    .path(config.anvil_bin())
-                    .timeout(30_000)
+                    .path(EthereumConfig::default().anvil_bin())
+                    .chain_id(ETH_CHAIN_ID)
             })
+            .unwrap()
             .erased();
+        let alice = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).unwrap();
+        let bob = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x22)).unwrap();
+        provider
+            .anvil_set_balance(alice.address(), parse_ether(alice_eth).unwrap())
+            .await
+            .unwrap();
+
+        // Deploying the token also mines the first block used by the fee estimator.
+        let decimals = 6;
+        let initial_tokens = parse_units(alice_tokens, decimals).unwrap().get_absolute();
+        let contract = TransferToken::deploy(provider.clone(), alice.address(), initial_tokens)
+            .await
+            .unwrap();
+        let token = Token::new(*contract.address(), "TEST".into(), decimals);
         let ctx = TransferContext {
             provider: provider.clone(),
             nonce: 0,
             amount: U256::ZERO,
         };
-        let alice = LocalSigner::random();
-        let bob = LocalSigner::random();
-        if alice_balance != "0" {
-            provider
-                .anvil_set_balance(alice.address(), parse_ether(alice_balance).unwrap())
-                .await
-                .unwrap();
-        }
         let builder = TxBuilder::new(provider.clone());
         TestContext {
             provider,
             ctx,
             alice,
             bob,
-            token: USDT.clone(),
+            token,
             builder,
         }
     }
@@ -746,7 +736,7 @@ mod tests {
             bob,
             mut builder,
             ..
-        } = test_context("1").await;
+        } = test_context("1", "0").await;
         let raw_amount = "0.01".to_string(); // 0.01 ETH
         builder
             .create_transfer(TransferPayload {
@@ -762,10 +752,11 @@ mod tests {
             .sign_and_send_tx(&alice)
             .await
             .expect("failed to send tx");
-        provider
-            .watch_pending_transaction(PendingTransactionConfig::new(tx_hash))
+        let receipt = PendingTransactionBuilder::new(provider.root().clone(), tx_hash)
+            .get_receipt()
             .await
             .unwrap();
+        assert!(receipt.status());
         let bob_balance = provider
             .get_balance(bob.address())
             .await
@@ -780,22 +771,14 @@ mod tests {
             provider,
             alice,
             bob,
+            mut builder,
             ..
-        } = test_context("0.1").await;
-        let mut builder = TxBuilder::new(provider.clone());
-        let erc20_retriver = crate::eth::erc20_retriver::Erc20Retriever::new(provider.clone());
+        } = test_context("0.1", "100").await;
+        let erc20_retriever = crate::eth::erc20_retriver::Erc20Retriever::new(provider.clone());
         let amount = "100.000000";
-        provider
-            .anvil_deal_erc20(
-                alice.address(),
-                token.address,
-                parse_units(amount, token.decimals).unwrap().get_absolute(),
-            )
-            .await
-            .unwrap();
         builder
             .create_transfer(TransferPayload {
-                token: USDT.clone(),
+                token: token.clone(),
                 raw_amount: amount.to_string(),
                 sender: alice.address(),
                 recipient: bob.address(),
@@ -804,44 +787,38 @@ mod tests {
             .await
             .unwrap();
         let tx_hash = builder.sign_and_send_tx(&alice).await.unwrap();
-        let _tx_receipt = provider
-            .watch_pending_transaction(PendingTransactionConfig::new(tx_hash))
+        let receipt = PendingTransactionBuilder::new(provider.root().clone(), tx_hash)
+            .get_receipt()
             .await
             .unwrap();
-        let balance = erc20_retriver
-            .balances(bob.address(), vec![USDT.clone()])
+        assert!(receipt.status());
+        let balance = erc20_retriever
+            .balances(bob.address(), vec![token.clone()])
             .await
             .unwrap();
         let token_balance = &balance[0];
-        let recepien_balance = token_balance
+        let recipient_balance = token_balance
             .token
             .get_balance(token_balance.balance)
             .to_string();
-        assert_eq!(recepien_balance, amount);
+        assert_eq!(recipient_balance, amount);
+        let contract = new_contract_api(provider, token.address);
+        assert_eq!(
+            contract.balanceOf(alice.address()).call().await.unwrap(),
+            U256::ZERO
+        );
     }
 
     #[tokio::test]
     async fn test_insufficient_token_balance_error() {
         let TestContext {
             token,
-            provider,
             ctx,
             alice,
             bob,
             ..
-        } = test_context("1").await;
-        let deal_amount = "100";
+        } = test_context("1", "100").await;
         let transfer_amount = "1000";
-        provider
-            .anvil_deal_erc20(
-                alice.address(),
-                token.address,
-                parse_units(deal_amount, token.decimals)
-                    .unwrap()
-                    .get_absolute(),
-            )
-            .await
-            .unwrap();
         let req = TransferPayload {
             token: token.clone(),
             raw_amount: transfer_amount.to_string(),
@@ -869,26 +846,14 @@ mod tests {
     #[tokio::test]
     async fn test_token_transfer_insufficient_eth_for_gas_fees() {
         let TestContext {
-            provider,
             token,
             ctx,
             alice,
             bob,
             ..
-        } = test_context("0").await;
+        } = test_context("0", "1000").await;
         let token_builder = TokenTransferBuilder;
-        let deal_amount = "1000";
         let transfer_amount = "100";
-        provider
-            .anvil_deal_erc20(
-                alice.address(),
-                token.address,
-                parse_units(deal_amount, token.decimals)
-                    .unwrap()
-                    .get_absolute(),
-            )
-            .await
-            .unwrap();
         let req = TransferPayload {
             token: token.clone(),
             raw_amount: transfer_amount.to_string(),
@@ -929,7 +894,7 @@ mod tests {
     async fn test_insufficient_ether_balance_error() {
         let TestContext {
             ctx, alice, bob, ..
-        } = test_context("0.5").await;
+        } = test_context("0.5", "0").await;
         let req = TransferPayload {
             token: ETH.clone(),
             raw_amount: "1.0".to_string(), // 1 ETH transfer
