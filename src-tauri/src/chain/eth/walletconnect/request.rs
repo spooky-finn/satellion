@@ -13,7 +13,8 @@ use super::{
     WalletConnectConfig, WalletConnectReview, active_address, effects, now,
     retry::{PreviousBroadcast, TransactionIntent},
     state::Preparation,
-    transaction_review, transactions, typed_data,
+    transaction_review::{self, TransactionPolicy},
+    transactions, typed_data,
 };
 use crate::{config::Config, db::Pool, eth::provider::checked_http_provider, session::SK};
 
@@ -68,6 +69,7 @@ pub(super) enum Action {
 
 pub(super) struct PreparedTransaction {
     pub(super) tx: TransactionRequest,
+    pub(super) policy: TransactionPolicy,
     pub(super) intent: TransactionIntent,
     pub(super) previous_broadcast: Option<PreviousBroadcast>,
 }
@@ -133,7 +135,7 @@ async fn prepare_action(
         ("eth_sendTransaction", [transaction]) => {
             let tx = transactions::parse_transaction(transaction, address, request.chain)?;
             let provider = checked_http_provider(url, request.chain).await?;
-            let effect_review = transaction_review::review_transaction(
+            let policy = transaction_review::review_transaction(
                 &provider,
                 &tx,
                 &mut review,
@@ -141,11 +143,11 @@ async fn prepare_action(
                 address,
             )
             .await?;
-            let (tx, fee) = transactions::estimate_transaction(&provider, tx).await?;
+            let (tx, fee) = transactions::estimate_transaction(&provider, tx, policy).await?;
             let base = matches!(request.chain, 8453 | 84532);
             let (simulation, l1_fee) = tokio::join!(
                 async {
-                    if effect_review == transaction_review::EffectReview::Simulate {
+                    if policy == TransactionPolicy::Simulate {
                         effects::review_simulated_effects(
                             &provider,
                             &tx,
@@ -187,6 +189,7 @@ async fn prepare_action(
             }
             Action::Transaction(Box::new(PreparedTransaction {
                 tx,
+                policy,
                 intent,
                 previous_broadcast,
             }))

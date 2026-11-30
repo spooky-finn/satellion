@@ -1,5 +1,5 @@
 use alloy::{
-    primitives::{Address, TxKind, U256, hex, keccak256},
+    primitives::{Address, TxKind, U256},
     providers::Provider,
     rpc::types::TransactionRequest,
     sol,
@@ -19,9 +19,10 @@ sol! {
     function transfer(address recipient, uint256 value);
 }
 
-/// Whether approval needs a simulation of the finalized transaction.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum EffectReview {
+/// Determines the gas limit, simulation and pre-sign checks for a reviewed call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TransactionPolicy {
+    NativeTransfer,
     Decoded,
     Simulate,
 }
@@ -32,7 +33,7 @@ pub(super) async fn review_transaction(
     review: &mut WalletConnectReview,
     chain: u32,
     address: Address,
-) -> Result<EffectReview, String> {
+) -> Result<TransactionPolicy, String> {
     let Some(TxKind::Call(target)) = tx.to else {
         return Err("The transaction requires a recipient".into());
     };
@@ -43,34 +44,38 @@ pub(super) async fn review_transaction(
         review.title = "Bridge via Across".into();
         review.fields.extend(deposit.review_fields());
         review.fields.push(deposit.deadline_field(target).await);
-        return Ok(EffectReview::Decoded);
+        return Ok(TransactionPolicy::Decoded);
     }
     if relay_bridge::review_deposit(review, chain, target, input, value, address).await? {
-        return Ok(EffectReview::Simulate);
+        return Ok(TransactionPolicy::Simulate);
     }
-    if token_info(chain, target).is_some()
-        && review_known_token_call(review, chain, target, input, value)?
-    {
-        return Ok(EffectReview::Decoded);
+    if token_info(chain, target).is_some() {
+        review_known_token_call(review, chain, target, input, value)?;
+        return Ok(TransactionPolicy::Decoded);
     }
 
+    if !input.is_empty() {
+        return Err(
+            "Only supported token and bridge contract calls are allowed on this network".into(),
+        );
+    }
+    // Precompiles can execute without account bytecode. Exclude the entire
+    // low system-address range from the plain-transfer path.
+    if target.as_slice()[..18] == [0; 18] {
+        return Err("A system address cannot receive a plain WalletConnect ETH transfer".into());
+    }
     let code = provider
         .get_code_at(target)
         .pending()
         .await
         .map_err(|_| "Could not check recipient code in pending network state")?;
-    if code.is_empty() {
-        if !input.is_empty() {
-            return Err(
-                "The transaction includes calldata but the destination has no deployed code".into(),
-            );
-        }
-        review.title = "Send ETH".into();
-        return Ok(EffectReview::Decoded);
+    if !code.is_empty() {
+        return Err(
+            "Only supported token and bridge contract calls are allowed on this network".into(),
+        );
     }
-
-    review_unrecognized_call(review, input);
-    Ok(EffectReview::Simulate)
+    review.title = "Send ETH".into();
+    Ok(TransactionPolicy::NativeTransfer)
 }
 
 fn decode_canonical<C: SolCall>(input: &[u8]) -> Option<C> {
@@ -84,11 +89,11 @@ fn review_known_token_call(
     target: Address,
     input: &[u8],
     eth_value: U256,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     match input.get(..4) {
         Some(selector)
             if selector == approveCall::SELECTOR || selector == transferCall::SELECTOR => {}
-        _ => return Ok(false),
+        _ => return Err("Only ERC-20 transfer and approve contract calls are supported".into()),
     }
     if !eth_value.is_zero() {
         return Err("This ERC-20 call cannot include an ETH payment".into());
@@ -112,39 +117,7 @@ fn review_known_token_call(
             ("Amount".into(), token_amount(chain, target, call.value)),
         ]);
     }
-    Ok(true)
-}
-
-fn review_unrecognized_call(review: &mut WalletConnectReview, input: &[u8]) {
-    review.title = "Review unrecognized contract call".into();
-    review.warn("Token movements and permission changes can differ from the preview. Contracts can omit or forge events.");
-    // ERC-20 and ERC-721 share approve(address,uint256). The calldata alone
-    // establishes neither the standard nor the effects of an unknown contract.
-    if input.starts_with(&approveCall::SELECTOR)
-        && let Some(call) = decode_canonical::<approveCall>(input)
-    {
-        review.fields.extend([
-            (
-                "Possible spender or operator".into(),
-                call.spender.to_checksum(None),
-            ),
-            ("Raw amount or token ID".into(), call.value.to_string()),
-        ]);
-    }
-    if let Some(selector) = input.get(..4) {
-        review
-            .fields
-            .push(("Function selector".into(), hex::encode_prefixed(selector)));
-    }
-    review
-        .fields
-        .push(("Calldata size".into(), format!("{} bytes", input.len())));
-    review
-        .fields
-        .push(("Calldata Keccak-256".into(), keccak256(input).to_string()));
-    if !input.is_empty() {
-        review.details = Some(hex::encode_prefixed(input));
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -161,7 +134,7 @@ mod tests {
     use crate::eth::config::EthereumConfig;
 
     #[tokio::test]
-    async fn pending_deployment_receives_contract_review() {
+    async fn denies_native_transfer_to_pending_deployment() {
         let anvil = Anvil::new()
             .path(EthereumConfig::default().anvil_bin())
             .spawn();
@@ -202,12 +175,11 @@ mod tests {
             .to(target)
             .input(TransactionInput::new(Bytes::new()));
         let mut review = WalletConnectReview::default();
-        let policy = review_transaction(&provider, &tx, &mut review, 1, sender)
-            .await
-            .unwrap();
-        review.warning = None;
-        assert_eq!(policy, EffectReview::Simulate);
-        assert_eq!(review.title, "Review unrecognized contract call");
+        assert!(
+            review_transaction(&provider, &tx, &mut review, 1, sender)
+                .await
+                .is_err_and(|error| error.contains("contract calls"))
+        );
     }
 
     #[tokio::test]
@@ -247,9 +219,10 @@ mod tests {
                 .value(value)
                 .input(TransactionInput::new(Bytes::copy_from_slice(calldata)));
             let mut review = WalletConnectReview::default();
-            review_transaction(&provider, &tx, &mut review, chain, sender)
+            let policy = review_transaction(&provider, &tx, &mut review, chain, sender)
                 .await
                 .unwrap();
+            assert_eq!(policy, TransactionPolicy::Simulate);
             assert_eq!(review.title, "Deposit into Relay");
             assert!(
                 review
@@ -266,51 +239,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn walletconnect_reviews_unknown_approval_without_assuming_token_standard() {
-        let address = address!("1000000000000000000000000000000000000000");
-        let target = address!("2000000000000000000000000000000000000000");
-        let call = approveCall {
-            spender: address,
+    async fn denies_unknown_contracts_and_unsupported_methods_before_rpc() {
+        let sender = address!("1000000000000000000000000000000000000000");
+        let unknown = address!("2000000000000000000000000000000000000000");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let relay = address!("4cd00e387622c35bddb9b4c962c136462338bc31");
+        let pool = address!("5c7bcd6e7de5423a257d81b442095a1a6ced35c5");
+        let approve = approveCall {
+            spender: sender,
             value: U256::from(7),
-        };
+        }
+        .abi_encode();
+        let provider = RootProvider::<alloy::network::Ethereum>::new_http(
+            "http://127.0.0.1:1".parse().unwrap(),
+        )
+        .erased();
+        for (chain, target, data) in [
+            (1, unknown, approve.clone()),
+            (8453, usdc, approve),
+            (1, usdc, vec![1, 2, 3, 4]),
+            (1, relay, vec![1, 2, 3, 4]),
+            (1, usdc, vec![]),
+            (1, relay, vec![]),
+            (1, pool, vec![]),
+        ] {
+            let tx = TransactionRequest::default()
+                .to(target)
+                .input(TransactionInput::new(data.into()));
+            let mut review = WalletConnectReview::default();
+            assert!(
+                review_transaction(&provider, &tx, &mut review, chain, sender)
+                    .await
+                    .is_err_and(|error| error.contains("contract calls")),
+                "chain {chain}, target {target}"
+            );
+        }
+        let precompile = address!("0000000000000000000000000000000000000100");
         let tx = TransactionRequest::default()
-            .to(target)
-            .input(TransactionInput::new(call.abi_encode().into()));
-        let anvil = Anvil::new()
-            .path(EthereumConfig::default().anvil_bin())
-            .spawn();
-        let provider =
-            RootProvider::<alloy::network::Ethereum>::new_http(anvil.endpoint_url()).erased();
-        provider
-            .anvil_set_code(target, Bytes::from_static(&[0]))
+            .to(precompile)
+            .input(TransactionInput::new(Bytes::new()));
+        assert!(
+            review_transaction(
+                &provider,
+                &tx,
+                &mut WalletConnectReview::default(),
+                1,
+                sender
+            )
             .await
-            .unwrap();
-        let mut review = WalletConnectReview::default();
-        review_transaction(&provider, &tx, &mut review, 1, address)
-            .await
-            .unwrap();
-        assert_eq!(review.title, "Review unrecognized contract call");
-        assert!(
-            review
-                .warning
-                .as_deref()
-                .is_some_and(|warning| warning.contains("can differ from the preview"))
-        );
-        assert!(review.spender.is_none());
-        assert!(review.allowance.is_none());
-        assert!(review.fields.contains(&(
-            "Possible spender or operator".into(),
-            "0x1000000000000000000000000000000000000000".into()
-        )));
-        assert!(
-            review
-                .fields
-                .contains(&("Raw amount or token ID".into(), "7".into()))
-        );
-        assert!(
-            review
-                .fields
-                .contains(&("Function selector".into(), "0x095ea7b3".into()))
+            .is_err_and(|error| error.contains("system address"))
         );
     }
 

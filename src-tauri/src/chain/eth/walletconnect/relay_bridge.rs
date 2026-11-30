@@ -54,7 +54,7 @@ pub(super) async fn review_deposit(
                 ReencodedCalldata::from_call(&call),
             )
         } else {
-            return Ok(false);
+            return Err("Only supported Relay deposit contract calls are allowed".into());
         };
     if order == B256::ZERO {
         return Err("A Relay deposit requires an order ID".into());

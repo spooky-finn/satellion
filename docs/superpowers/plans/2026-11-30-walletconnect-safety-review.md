@@ -1,6 +1,6 @@
 # WalletConnect safety review and implementation plan
 
-**Goal.** Preserve detailed reviews for known contracts and general reviews for arbitrary contracts while tightening session permissions, relay privacy and recovery after a payment.
+**Goal.** Restrict WalletConnect transactions to plain ETH transfers and supported ERC-20, Across and Relay calls while tightening session permissions, relay privacy and recovery after a payment.
 
 **Scope.** This review covers the November 30 local working tree, including the unpublished Relay and clear-signing integration on top of feature commit `c4e3ced`. Use that combined tree for implementation. The product flow and its existing restrictions are documented in [the WalletConnect architecture notes](../../../src-tauri/src/chain/eth/docs/walletconnect.md).
 
@@ -67,7 +67,7 @@ Use the subagent-driven-development workflow. Start isolated worktrees from the 
 
 **Own** `wc/effects.rs`, `wc/transaction_review.rs` and the transaction branch of `wc/request.rs`. Agree the boundary with C and F before editing the shared request module.
 
-- [x] Look up recipient code in the same pending-state view used for estimation. If the provider cannot establish that the recipient is code-free in that view, use an explicit uncertain review or return an actionable error. Keep the generic contract path and native risk acknowledgement.
+- [x] Check that the recipient of a plain ETH transfer has no code in pending state when preparing and signing it. Reject unsupported contract targets, unsupported methods on known targets, and calldata that fails the registered decoder.
 - [x] Return a typed decision about effect simulation from classification. Preserve the distinction between an explicit failed transaction, an unsupported block tag or method, and an unavailable provider. Use latest-state fallback only when appropriate, label it, and show the limitations. A failed finalized call must prevent approval.
 - [x] Use a fake RPC for latest-empty/pending-code, unsupported pending queries, explicit validation errors, call reverts and unavailable simulation. Assert the review and approval decision for each. Test that changing warning copy cannot change whether simulation runs.
 
@@ -83,7 +83,7 @@ Use the subagent-driven-development workflow. Start isolated worktrees from the 
 
 - [x] Start **B and D's native recovery work** immediately, alongside **E and F** on separate files. A can develop the isolated host in parallel and take over relay wiring after B. C can develop its pure parser and serialization tests immediately and connect the origin after B. Merge B before changes to shared lifecycle code. Assign one integrator to regenerate Specta bindings after all native interfaces settle.
 - [x] Run `node --experimental-strip-types --test tests/walletconnect*.test.mjs`, `pnpm build`, and `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --test-threads=1`. Report filtered or unavailable tests explicitly. Exercise a packaged Tauri wallet using a disposable account, a controlled relay/dApp and a local RPC. Observe pairing, rejection, native approval, response delivery, lock and Tor transition. Avoid public-chain broadcasts.
-- [x] Document which supported platforms actually supply OS screen-lock events and test macOS lock during approval. Treat additional platform adapters as a separate platform deliverable if those guarantees are required. Recheck that grants clear on account change, a new context cannot settle an old request, arbitrary contracts still receive general review, and both bridge fixtures retain their specific fields.
+- [x] Document which supported platforms actually supply OS screen-lock events and test macOS lock during approval. Treat additional platform adapters as a separate platform deliverable if those guarantees are required. Recheck that grants clear on account change, a new context cannot settle an old request, unsupported contract requests are rejected before native approval, and both bridge fixtures retain their specific fields.
 
 **Review baseline.** The local run passed 59 Rust library tests and both JavaScript relay tests. Svelte and TypeScript checks passed. Nine Ethereum fork-dependent Rust tests were filtered. The findings above come from source inspection, including installed package code. Live dApp pairing, native-dialog behavior on each platform and Tor traffic were not exercised in this review.
 

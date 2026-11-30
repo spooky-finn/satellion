@@ -9,6 +9,8 @@ use alloy::{
 use alloy_provider::DynProvider;
 use serde_json::Value;
 
+use super::transaction_review::TransactionPolicy;
+
 const GAS_PRICE_ORACLE: Address = address!("420000000000000000000000000000000000000f");
 
 sol! {
@@ -76,8 +78,23 @@ pub(super) fn parse_transaction(
 pub(super) async fn estimate_transaction(
     provider: &DynProvider,
     mut tx: TransactionRequest,
+    policy: TransactionPolicy,
 ) -> Result<(TransactionRequest, U256), String> {
-    let requested_gas = tx.gas.take();
+    let requested_gas = if policy == TransactionPolicy::NativeTransfer {
+        // No execution gas is needed for an empty-calldata payment. Keeping
+        // this ceiling in the signed envelope also covers later code changes.
+        let access_cost = tx.access_list.as_ref().map_or(0, |list| {
+            2_400 * list.len() as u64 + 1_900 * list.storage_keys_count() as u64
+        });
+        let intrinsic = 21_000 + access_cost;
+        if tx.gas.is_some_and(|limit| limit < intrinsic) {
+            return Err("The requested gas limit is below the intrinsic transfer cost".into());
+        }
+        tx.gas = Some(intrinsic);
+        tx.gas
+    } else {
+        tx.gas.take()
+    };
     let legacy_fee_hint = tx.gas_price.take();
     let from = tx.from.ok_or("Transaction sender is missing")?;
     let (gas, fees, nonce) = tokio::join!(
@@ -154,6 +171,53 @@ mod tests {
         assert!(tx(json!({"maxFeePerGas":"0x2", "maxPriorityFeePerGas":"0x1"})).is_ok());
         for field in ["maxFeePerGas", "maxPriorityFeePerGas"] {
             assert!(tx(json!({"gasPrice":"0x2", field: "0x1"})).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn walletconnect_plain_transfers_have_only_intrinsic_gas() {
+        use alloy::primitives::B256;
+        use serde_json::json;
+        let anvil = Anvil::new()
+            .path(EthereumConfig::default().anvil_bin())
+            .chain_id(1)
+            .spawn();
+        let provider =
+            RootProvider::<alloy::network::Ethereum>::new_http(anvil.endpoint_url()).erased();
+        provider.anvil_mine(Some(1), None).await.unwrap();
+        let accounts = provider.get_accounts().await.unwrap();
+        let (sender, recipient) = (accounts[0], accounts[1]);
+        for (access_list, expected) in [
+            (json!([]), 21_000u64),
+            (
+                json!([{"address": recipient, "storageKeys": [B256::ZERO]}]),
+                25_300u64,
+            ),
+        ] {
+            let mut body =
+                json!({"from":sender, "to":recipient, "value":"0x1", "accessList":access_list});
+            for supplied in [false, true] {
+                if supplied {
+                    body["gas"] = json!("0x186a0");
+                }
+                let tx = parse_transaction(&body, sender, 1).unwrap();
+                let (tx, fee) =
+                    estimate_transaction(&provider, tx, TransactionPolicy::NativeTransfer)
+                        .await
+                        .unwrap();
+                assert_eq!(tx.gas, Some(expected));
+                assert_eq!(
+                    fee,
+                    U256::from(expected) * U256::from(tx.max_fee_per_gas.unwrap())
+                );
+            }
+            body["gas"] = json!("0x51ff");
+            let tx = parse_transaction(&body, sender, 1).unwrap();
+            assert!(
+                estimate_transaction(&provider, tx, TransactionPolicy::NativeTransfer)
+                    .await
+                    .is_err()
+            );
         }
     }
 

@@ -580,57 +580,114 @@ async fn approves_exact_contract_call_once_on_anvil() {
         U256::from(1_000_000_000_000_000u64),
     );
 
-    let router = address!("3000000000000000000000000000000000000000");
-    let calldata = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef, 0x01]);
-    let contract_call = |id: &str, data: &Bytes| {
+    let payment_request = |id: &str, target: Address, data: &Bytes| -> WalletConnectRequest {
         serde_json::from_value(json!({
-            "topic": topic,
-            "id": id,
-            "handle": id.repeat(32 / id.len()),
-            "chain": 1,
-            "method": "eth_sendTransaction",
+            "topic": topic, "id": id, "handle": id.repeat(32 / id.len()),
+            "chain": 1, "method": "eth_sendTransaction",
             "params_json": json!([{
-                "from": address, "to": router, "data": data, "value": "0x7",
+                "from": address, "to": target, "data": data, "value": "0x7",
             }]).to_string(),
             "expires_at": now() + SESSION_LIFETIME,
         }))
         .unwrap()
     };
-    assert!(
-        prepare_request(&contract_call("6", &calldata), &config, &sk, &db)
+    let unknown = address!("3000000000000000000000000000000000000000");
+    let plain_eth = payment_request("15", unknown, &Bytes::new());
+    let review = prepare_request(&plain_eth, &config, &sk, &db)
+        .await
+        .unwrap();
+    assert_eq!(review.title, "Send ETH");
+    let outcome = approve_request(&plain_eth.handle, &config, &sk, async |_| {
+        provider
+            .anvil_set_code(unknown, Bytes::from_static(&[0]))
             .await
-            .is_err()
+            .unwrap();
+        Ok(true)
+    })
+    .await;
+    assert!(
+        matches!(&outcome, Err(message) if message.contains("recipient now has contract code")),
+        "expected approval to reject a changed recipient, got {outcome:?}"
     );
-    // A deployed contract can still reject the proposed call.
+    assert_eq!(provider.get_transaction_count(address).await.unwrap(), 2);
+    assert_eq!(provider.get_balance(unknown).await.unwrap(), U256::ZERO);
+
+    let transfer = payment_request("17", SPENDER, &Bytes::new());
+    let review = prepare_request(&transfer, &config, &sk, &db).await.unwrap();
+    assert_eq!(review.title, "Send ETH");
+    assert!(matches!(
+        approve_request(&transfer.handle, &config, &sk, async |_| Ok(true))
+            .await
+            .unwrap(),
+        WalletConnectOutcome::Submitted { .. }
+    ));
+    assert_eq!(
+        provider.get_balance(SPENDER).await.unwrap(),
+        U256::from(1_000_000_000_000_007u64)
+    );
+
+    let depository = address!("4cd00e387622c35bddb9b4c962c136462338bc31");
+    let order = alloy::primitives::B256::repeat_byte(1);
+    alloy::sol! { function depositNative(address depositor, bytes32 id) external payable; }
+    use alloy::sol_types::SolCall;
+    let deposit: Bytes = depositNativeCall {
+        depositor: address,
+        id: order,
+    }
+    .abi_encode()
+    .into();
     provider
-        .anvil_set_code(router, Bytes::from_static(&[0x60, 0, 0x60, 0, 0xfd]))
+        .anvil_set_code(depository, Bytes::from_static(&[0]))
+        .await
+        .unwrap();
+    // Even a recognized selector is forbidden when sent to an arbitrary contract.
+    // Plain ETH also executes its receive/fallback code.
+    for forbidden in [
+        payment_request("6", unknown, &deposit),
+        payment_request("7", unknown, &Bytes::new()),
+        payment_request(
+            "8",
+            depository,
+            &Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+        ),
+    ] {
+        assert!(
+            prepare_request(&forbidden, &config, &sk, &db)
+                .await
+                .is_err()
+        );
+        assert!(
+            approve_request(&forbidden.handle, &config, &sk, unexpected_confirmation)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(provider.get_transaction_count(address).await.unwrap(), 3);
+
+    let relay_deposit = |id| payment_request(id, depository, &deposit);
+    // An allowed deposit still fails preparation if its execution reverts.
+    provider
+        .anvil_set_code(depository, Bytes::from_static(&[0x60, 0, 0x60, 0, 0xfd]))
         .await
         .unwrap();
     assert!(
-        prepare_request(&contract_call("7", &calldata), &config, &sk, &db)
+        prepare_request(&relay_deposit("16"), &config, &sk, &db)
             .await
             .is_err_and(|error| error.contains("RPC could not simulate"))
     );
 
-    // This payable contract stores the actual CALLVALUE in slot zero.
+    // Stand in for the payable Relay depository and record the approved ETH amount.
     provider
-        .anvil_set_code(router, Bytes::from_static(&[0x34, 0x60, 0, 0x55, 0]))
+        .anvil_set_code(depository, Bytes::from_static(&[0x34, 0x60, 0, 0x55, 0]))
         .await
         .unwrap();
-    let review = prepare_request(&contract_call("8", &Bytes::new()), &config, &sk, &db)
-        .await
-        .unwrap();
+    let call = relay_deposit("9");
+    let review = prepare_request(&call, &config, &sk, &db).await.unwrap();
+    assert_eq!(review.title, "Deposit into Relay");
     assert_eq!(
         review.target.as_deref(),
-        Some("0x3000000000000000000000000000000000000000")
+        Some(depository.to_checksum(None).as_str())
     );
-    let rejected = approve_request(&"8".repeat(32), &config, &sk, async |_| Ok(false)).await;
-    assert_eq!(rejected.unwrap(), WalletConnectOutcome::Rejected);
-    assert_eq!(provider.get_balance(router).await.unwrap(), U256::ZERO);
-
-    let call = contract_call("9", &calldata);
-    let review = prepare_request(&call, &config, &sk, &db).await.unwrap();
-    assert_eq!(review.details.as_deref(), Some("0xdeadbeef01"));
     assert_eq!(review.value_eth.as_deref(), Some("0.000000000000000007"));
     assert!(review.fee_eth.is_some());
     assert!(
@@ -641,28 +698,28 @@ async fn approves_exact_contract_call_once_on_anvil() {
     );
     let outcome = approve_request(&call.handle, &config, &sk, async |approval| {
         let description = approval.description();
-        assert!(description.contains("Token movements and permission changes"));
-        assert!(description.contains("Function selector: 0xdeadbeef"));
-        assert!(description.contains("Calldata Keccak-256: 0x8c4f5adf324091d1f71bcb1bcaf7561e8259c9e8ec0ce8b997dc50f7bcfaeb71"));
-        assert!(!description.contains("0xdeadbeef01"));
+        assert!(description.contains("Deposit amount: 0.000000000000000007 ETH"));
+        assert!(description.contains(&format!("Relay order ID: {order}")));
         Ok(true)
     })
     .await
     .unwrap();
     let WalletConnectOutcome::Submitted { hash } = outcome else {
-        panic!("expected submitted contract call, got {outcome:?}");
+        panic!("expected submitted deposit, got {outcome:?}");
     };
     provider.anvil_mine(Some(1), None).await.unwrap();
-    assert!(
-        provider
-            .get_transaction_receipt(hash.parse().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .status()
-    );
+    let receipt = provider
+        .get_transaction_receipt(hash.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(receipt.status());
+    assert_eq!(receipt.to, Some(depository));
     assert_eq!(
-        provider.get_storage_at(router, U256::ZERO).await.unwrap(),
+        provider
+            .get_storage_at(depository, U256::ZERO)
+            .await
+            .unwrap(),
         U256::from(7)
     );
 
@@ -701,7 +758,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
         .unwrap();
     drop(db);
     let db = open_db();
-    let review = prepare_request(&contract_call("10", &calldata), &config, &sk, &db)
+    let review = prepare_request(&relay_deposit("10"), &config, &sk, &db)
         .await
         .unwrap();
     assert!(
@@ -719,7 +776,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
         SPENDER,
         &parse_transaction(
             &json!({
-                "from": SPENDER, "to": router, "data": calldata, "value": "0x7"
+                "from": SPENDER, "to": depository, "data": deposit, "value": "0x7"
             }),
             SPENDER,
             1,
@@ -755,7 +812,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
         WalletConnectOutcome::Rejected,
     );
 
-    let repeat = contract_call("11", &calldata);
+    let repeat = relay_deposit("11");
     prepare_request(&repeat, &config, &sk, &db).await.unwrap();
     let repeated = approve_request(&repeat.handle, &config, &sk, async |approval| {
         assert!(approval.description().contains("Previous broadcast hash"));
@@ -764,7 +821,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
     .await
     .unwrap();
     assert!(matches!(repeated, WalletConnectOutcome::Submitted { .. }));
-    assert_eq!(provider.get_transaction_count(address).await.unwrap(), 4);
+    assert_eq!(provider.get_transaction_count(address).await.unwrap(), 5);
 
     // The relay reports publication under the original native request handle.
     let published_hash = sk
@@ -777,7 +834,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
         .unwrap()
         .unwrap();
     super::retry::published(&db, address, published_hash).unwrap();
-    let blocked = contract_call("12", &calldata);
+    let blocked = relay_deposit("12");
     let review = prepare_request(&blocked, &config, &sk, &db).await.unwrap();
     assert!(review.fields.contains(&(
         "Previous response".into(),
@@ -786,7 +843,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
     db.get().unwrap().batch_execute("CREATE TRIGGER reject_journal BEFORE INSERT ON walletconnect_broadcasts BEGIN SELECT RAISE(FAIL, 'simulated storage failure'); END;").unwrap();
     let blocked = approve_request(&blocked.handle, &config, &sk, async |_| Ok(true)).await;
     assert!(blocked.is_err_and(|message| message.contains("stopped before broadcasting")));
-    assert_eq!(provider.get_transaction_count(address).await.unwrap(), 4);
+    assert_eq!(provider.get_transaction_count(address).await.unwrap(), 5);
 
     let message_bytes = Bytes::from_static(b"WalletConnect approval test");
     let message = |id: &str| {

@@ -13,7 +13,6 @@
     chain_name: (chain: number) => string
   } = $props()
 
-  const transaction = $derived(method === 'eth_sendTransaction')
   const target_label = $derived(
     review.spender
       ? 'Token contract'
@@ -51,8 +50,8 @@
 </dl>
 
 {#if review.details}
-  <details open={!transaction}>
-    <summary>{transaction ? 'Calldata' : 'Data to sign'}</summary>
+  <details open>
+    <summary>Data to sign</summary>
     <pre>{review.details}</pre>
   </details>
 {/if}

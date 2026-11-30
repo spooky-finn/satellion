@@ -1,7 +1,7 @@
 use alloy::{
     consensus::{SignableTransaction, Transaction, TxEnvelope},
     network::TxSignerSync,
-    primitives::{B256, hex},
+    primitives::{B256, TxKind, hex},
     providers::Provider,
     signers::{SignerSync, local::PrivateKeySigner},
 };
@@ -13,6 +13,7 @@ use super::{
     WalletConnectConfig, now,
     request::{Action, PreparedTransaction, time_remaining},
     state::Approval,
+    transaction_review::TransactionPolicy,
 };
 use crate::{
     chain_trait::SecureKey,
@@ -80,12 +81,9 @@ pub(super) async fn approve_request(
 
 impl Approval {
     pub(super) fn description(&self) -> String {
-        // The WebView displays full calldata. The native dialog shows its fixed-size
-        // summary and digest so long calls do not require dozens of dialog pages.
-        let show_details = !matches!(self.prepared.action, Action::Transaction(_));
         self.prepared
             .review
-            .description(&self.peer, self.address, self.chain, show_details)
+            .description(&self.peer, self.address, self.chain)
     }
 
     pub(super) fn ensure_active(&self) -> Result<(), String> {
@@ -181,6 +179,22 @@ impl Approval {
                     .clone()
                     .build_1559()
                     .map_err(|_| "Could not build the approved Ethereum transaction")?;
+                if transaction.policy == TransactionPolicy::NativeTransfer {
+                    let TxKind::Call(recipient) = tx.to else {
+                        return Err("The ETH transfer requires a recipient".into());
+                    };
+                    let code = provider
+                        .get_code_at(recipient)
+                        .pending()
+                        .await
+                        .map_err(|_| "Could not recheck the ETH recipient's pending code")?;
+                    if !code.is_empty() {
+                        return Err(
+                            "The ETH recipient now has contract code. The transfer was blocked."
+                                .into(),
+                        );
+                    }
+                }
                 let signature = self
                     .with_signer(config, sk, |signer| {
                         signer

@@ -157,6 +157,9 @@ fn across_deposit(chain: u32, target: Address, input: &[u8]) -> Result<Option<De
             canonical_calldata: ReencodedCalldata::from_call(&call),
         }));
     }
+    if target == pool || target == periphery {
+        return Err("Only supported Across deposit contract calls are allowed".into());
+    }
     Ok(None)
 }
 

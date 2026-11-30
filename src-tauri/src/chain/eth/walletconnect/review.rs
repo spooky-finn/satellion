@@ -28,13 +28,7 @@ impl WalletConnectReview {
         }
     }
 
-    pub(super) fn description(
-        &self,
-        peer: &Peer,
-        address: Address,
-        chain: u32,
-        show_details: bool,
-    ) -> String {
+    pub(super) fn description(&self, peer: &Peer, address: Address, chain: u32) -> String {
         let mut lines = vec![
             format!("Requesting dApp: {}", peer.display()),
             format!("WalletConnect account: {}", address.to_checksum(None)),
@@ -65,7 +59,7 @@ impl WalletConnectReview {
                 .iter()
                 .map(|(label, value)| format!("{label}: {value}")),
         );
-        if show_details && let Some(details) = &self.details {
+        if let Some(details) = &self.details {
             lines.push(details.clone());
         }
         lines.join("\n")
