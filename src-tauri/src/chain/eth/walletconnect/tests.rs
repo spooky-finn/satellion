@@ -32,12 +32,22 @@ const TOKEN: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
 const SPENDER: Address = address!("2000000000000000000000000000000000000000");
 
 fn grant(topic: &str, address: Address, methods: &[&str]) -> WalletConnectGrant {
+    grant_with_expiry(topic, address, methods, now() + 120)
+}
+
+fn grant_with_expiry(
+    topic: &str,
+    address: Address,
+    methods: &[&str],
+    expiry: u32,
+) -> WalletConnectGrant {
     serde_json::from_value(json!({
         "topic": topic,
         "address": address,
         "origin": "https://swap.example",
-        "verified": true,
-        "chains": [{"id": 1, "methods": methods}],
+        "sdk_verified_origin": "https://swap.example",
+        "expires_at": expiry,
+        "chains": [{"id": 1, "methods": methods, "events": []}],
     }))
     .unwrap()
 }
@@ -227,6 +237,140 @@ fn walletconnect_expired_approval_cannot_consume_reused_request_id() {
     assert!(!state.consume_confirmation(&replacement));
 }
 
+#[test]
+fn elapsed_request_deadline_cannot_start_preparation_under_a_live_grant() {
+    let topic = "1".repeat(64);
+    let mut state = WalletConnectState::default();
+    state
+        .authorize(grant(&topic, SPENDER, &["personal_sign"]), SPENDER)
+        .unwrap();
+    let request = serde_json::from_value(json!({
+        "topic": topic, "id": "1", "handle": "1".repeat(32), "chain": 1,
+        "method": "personal_sign", "params_json": "[]", "expires_at": 9,
+    }))
+    .unwrap();
+    assert!(state.begin_request(&request, SPENDER, 9).is_err());
+}
+
+#[tokio::test]
+async fn session_expiry_during_confirmation_prevents_signing_and_releases_capacity() {
+    let mut config = Config::default();
+    config.eth.walletconnect_project_id = "local-test".into();
+    let wallet = Wallet::new(
+        config.clone(),
+        "session-expiry".into(),
+        "test test test test test test test test test test test junk".into(),
+        "session-expiry".into(),
+        None,
+    )
+    .unwrap();
+    let mut session = Session::new(wallet, Duration::from_secs(120));
+    let address = active_address(&session).unwrap();
+    let deadline = now() + 2;
+    for index in 1..=16 {
+        session
+            .walletconnect
+            .authorize(
+                grant_with_expiry(
+                    &format!("{index:064x}"),
+                    address,
+                    &["personal_sign"],
+                    deadline,
+                ),
+                address,
+            )
+            .unwrap();
+    }
+    let topic = format!("{:064x}", 1);
+    let request: WalletConnectRequest = serde_json::from_value(json!({
+        "topic": topic, "id": "1", "handle": "1".repeat(32), "chain": 1,
+        "method": "personal_sign", "params_json": json!(["0x616263", address]).to_string(),
+        "expires_at": deadline + 120,
+    }))
+    .unwrap();
+    let sk = SessionKeeper::with_revocation(None, None, SessionRevocation::default());
+    sk.lock().await.set(session);
+    let config = Mutex::new(config);
+    prepare_request(&request, &config, &sk).await.unwrap();
+    let result = approve_request(&request.handle, &config, &sk, async |_approval| {
+        tokio::time::sleep(super::request::time_remaining(deadline)).await;
+        Ok(true)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, WalletConnectOutcome::Expired);
+    let mut sk = sk.lock().await;
+    let state = &mut sk.unexpired_session().unwrap().walletconnect;
+    let mut fresh = request;
+    fresh.id = "2".into();
+    state
+        .authorize(grant(&"f".repeat(64), address, &["personal_sign"]), address)
+        .unwrap();
+    assert!(state.begin_request(&fresh, address, now()).is_err());
+    assert!(
+        state
+            .authorize(
+                grant_with_expiry(&"a".repeat(64), address, &["personal_sign"], deadline),
+                address
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn request_verification_requires_matching_sdk_origins_and_normalizes_default_ports() {
+    let topic = "1".repeat(64);
+    let mut state = WalletConnectState::default();
+    state
+        .authorize(grant(&topic, SPENDER, &["personal_sign"]), SPENDER)
+        .unwrap();
+    let mut request: WalletConnectRequest = serde_json::from_value(json!({
+        "topic": topic, "id": "1", "handle": "1".repeat(32), "chain": 1,
+        "method": "personal_sign", "params_json": "[]", "expires_at": now() + 60,
+        "verified_origin": "https://SWAP.example:443",
+    }))
+    .unwrap();
+    let settings = Config::default();
+    let display = |state: &mut WalletConnectState, request: &WalletConnectRequest| {
+        let preparation = state.begin_request(request, SPENDER, now()).unwrap();
+        let prepared_origin = preparation.peer.sdk_reported_origin().map(str::to_owned);
+        let prepared = PreparedRequest {
+            action: Action::Message(Bytes::from_static(b"test")),
+            review: WalletConnectReview::default(),
+        };
+        state.finish_request(&preparation, Ok(prepared)).unwrap();
+        let approval = state
+            .claim_approval(
+                &request.handle,
+                &WalletConnectConfig::from(&settings),
+                SessionAccess::default(),
+                now(),
+            )
+            .unwrap()
+            .unwrap();
+        state.finish_approval(&approval);
+        assert_eq!(
+            prepared_origin.as_deref(),
+            approval.peer.sdk_reported_origin()
+        );
+        approval.peer.display()
+    };
+    let peer = display(&mut state, &request);
+    assert!(peer.contains("https://swap.example"));
+    assert!(peer.contains("wallet UI reports WalletConnect Verify match"));
+    request.id = "2".into();
+    request.verified_origin = None;
+    assert!(display(&mut state, &request).contains("unverified"));
+    state.disconnect(&topic);
+    let metadata_claim = serde_json::from_value(json!({
+        "topic": topic, "address": SPENDER, "origin": "https://swap.example", "verified": true,
+        "expires_at": now() + 120, "chains": [{"id": 1, "methods": ["personal_sign"], "events": []}],
+    })).unwrap();
+    state.authorize(metadata_claim, SPENDER).unwrap();
+    request.verified_origin = Some("https://swap.example".into());
+    assert!(display(&mut state, &request).contains("unverified"));
+}
+
 #[tokio::test]
 async fn approves_exact_contract_call_once_on_anvil() {
     let mut config = Config::default();
@@ -345,10 +489,9 @@ async fn approves_exact_contract_call_once_on_anvil() {
         );
         let description = approval.description();
         assert!(description.contains("Allowance: 0.000250 USDC"));
-        assert!(
-            description
-                .contains("Requesting dApp: https://swap.example (verified by WalletConnect)")
-        );
+        assert!(description.contains(
+            "Requesting dApp: https://swap.example (wallet UI reports WalletConnect Verify match)"
+        ));
         approval.ensure_active()?;
         Ok(true)
     })

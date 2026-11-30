@@ -92,7 +92,7 @@ pub(super) async fn prepare_request(
         let address = active_address(session)?;
         let preparation = session
             .walletconnect
-            .begin_request(request, address, received_at)?;
+            .begin_request(request, address, now())?;
         (url, preparation, access)
     };
 
@@ -100,19 +100,18 @@ pub(super) async fn prepare_request(
         biased;
         _ = access.cancelled() => Err("The wallet locked during request preparation".into()),
         _ = preparation.cancelled.cancelled() => return Err("WalletConnect request was cancelled during preparation".into()),
-        _ = tokio::time::sleep(time_remaining(request.expires_at)) => Err("The WalletConnect request expired".into()),
+        _ = tokio::time::sleep(time_remaining(preparation.expires_at)) => Err("The WalletConnect request expired".into()),
         result = prepare_action(request, &url, preparation.address, &preparation.chains) => result,
     };
     let config = config.lock().await;
     let settings = WalletConnectConfig::enabled(&config)?;
-    let prepared = if settings.rpc_url(request.chain)? != url || request.expires_at <= now() {
+    let mut sk = sk.lock().await;
+    let prepared = if settings.rpc_url(request.chain)? != url || preparation.expires_at <= now() {
         Err("The WalletConnect request expired or its network changed".into())
     } else {
         prepared
     };
-    sk.lock()
-        .await
-        .unexpired_session()?
+    sk.unexpired_session()?
         .walletconnect
         .finish_request(&preparation, prepared)
 }

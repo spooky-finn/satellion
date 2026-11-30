@@ -60,18 +60,6 @@ export function attach_relay(
     handlers.session_ended(relay, topic)
   const on_proposal_expired = ({ id }: { id: number }) =>
     handlers.proposal_expired(relay, id)
-  const on_authenticate = ({ id }: { id: number }) => {
-    void client
-      .rejectSessionAuthenticate({
-        id,
-        reason: {
-          code: 5101,
-          message: 'WalletConnect authentication is unsupported',
-        },
-      })
-      .catch(() => {})
-  }
-
   const relay: WalletConnectRelay = {
     pair: client.pair.bind(client),
     approveSession: client.approveSession.bind(client),
@@ -87,7 +75,6 @@ export function attach_relay(
       client.off('session_delete', on_session_ended)
       sign_events.off('session_expire', on_session_ended)
       client.off('proposal_expire', on_proposal_expired)
-      client.off('session_authenticate', on_authenticate)
       await close_relay(client, notify_dapps, lifetime)
     },
   }
@@ -96,7 +83,6 @@ export function attach_relay(
   client.on('session_delete', on_session_ended)
   sign_events.on('session_expire', on_session_ended)
   client.on('proposal_expire', on_proposal_expired)
-  client.on('session_authenticate', on_authenticate)
   return relay
 }
 

@@ -56,7 +56,7 @@
       <div class="peer-domain stack">
         <span>{peer.origin}</span>
         <span class={peer.verified ? 'muted' : 'unverified'}>
-          {peer.verified ? 'Verified domain' : 'Domain unverified'}
+          {peer.verified ? 'WalletConnect Verify match' : 'Domain unverified'}
         </span>
       </div>
       <div class="row">
@@ -99,6 +99,14 @@
                 </ul>
               {:else}
                 <span class="muted">No request methods</span>
+              {/if}
+              {#if grant.events.length}
+                <span class="muted">Events</span>
+                <ul class="method-list">
+                  {#each grant.events as event (event)}
+                    <li><code>{event}</code></li>
+                  {/each}
+                </ul>
               {/if}
             </dd>
           </div>

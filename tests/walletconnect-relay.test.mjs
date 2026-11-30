@@ -35,6 +35,8 @@ test('offline relay retirement detaches SDK listeners and closes the transport',
     proposal_expired: () => calls.push('expired proposal'),
     session_ended: (_, topic) => calls.push(topic),
   }, lifetime)
+  // SignClient dispatches its ordinary proposal fallback only with no auth listener.
+  assert.equal(client.listenerCount('session_authenticate'), 0)
   sign_events.emit('session_expire', { topic: 'expired session' })
   const request = { id: 7, topic: 'request topic', params: { request: {} } }
   client.emit('session_request', request)

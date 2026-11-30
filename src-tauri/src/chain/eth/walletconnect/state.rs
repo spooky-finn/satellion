@@ -25,7 +25,8 @@ pub struct WalletConnectGrant {
     topic: String,
     address: String,
     origin: Option<String>,
-    verified: bool,
+    sdk_verified_origin: Option<String>,
+    expires_at: u32,
     chains: Vec<WalletConnectChainGrant>,
 }
 
@@ -33,6 +34,7 @@ pub struct WalletConnectGrant {
 struct WalletConnectChainGrant {
     id: u32,
     methods: Vec<String>,
+    events: Vec<String>,
 }
 
 impl WalletConnectGrant {
@@ -52,6 +54,13 @@ impl WalletConnectGrant {
             {
                 return Err("Invalid WalletConnect session methods".into());
             }
+            if chain
+                .events
+                .iter()
+                .any(|event| !matches!(event.as_str(), "accountsChanged" | "chainChanged"))
+            {
+                return Err("Invalid WalletConnect session events".into());
+            }
         }
         Ok(())
     }
@@ -60,32 +69,63 @@ impl WalletConnectGrant {
 #[derive(Clone)]
 pub(super) struct Peer {
     origin: Option<String>,
-    verified: bool,
+    sdk_match: bool,
+}
+
+fn normalized_origin(origin: &str) -> Option<String> {
+    if origin.len() > 512 {
+        return None;
+    }
+    let url = tauri::Url::parse(origin).ok()?;
+    (matches!(url.scheme(), "https" | "http")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.origin().ascii_serialization())
 }
 
 impl Peer {
-    fn from_grant(grant: &WalletConnectGrant) -> Self {
-        let origin = grant
-            .origin
-            .as_deref()
-            .filter(|origin| origin.len() <= 512)
-            .and_then(|origin| tauri::Url::parse(origin).ok())
-            .filter(|url| matches!(url.scheme(), "https" | "http") && url.host().is_some())
-            .map(|url| url.origin().ascii_serialization());
-        let verified = origin.is_some() && grant.verified;
-        Self { origin, verified }
+    fn from_grant(grant: &WalletConnectGrant) -> Result<Self, String> {
+        let origin = grant.origin.as_deref().and_then(normalized_origin);
+        let sdk_match = if let Some(reported) = &grant.sdk_verified_origin {
+            if origin.is_none() || normalized_origin(reported) != origin {
+                return Err("Conflicting WalletConnect proposal domain".into());
+            }
+            true
+        } else {
+            false
+        };
+        Ok(Self { origin, sdk_match })
+    }
+
+    fn for_request(&self, reported: Option<&str>) -> Result<Self, String> {
+        let mut peer = self.clone();
+        if self.sdk_match
+            && let Some(reported) = reported
+            && normalized_origin(reported) != self.origin
+        {
+            return Err("The verified dApp domain changed".into());
+        }
+        peer.sdk_match &= reported.is_some();
+        Ok(peer)
+    }
+
+    // Both Verify results are forwarded by the wallet UI. Rust does not attest them.
+    pub(super) fn sdk_reported_origin(&self) -> Option<&str> {
+        self.origin.as_deref().filter(|_| self.sdk_match)
     }
 
     pub(super) fn display(&self) -> String {
-        match &self.origin {
-            Some(origin) if self.verified => format!("{origin} (verified by WalletConnect)"),
-            Some(origin) => format!("{origin} (unverified domain)"),
-            None => "Unknown domain (unverified)".into(),
+        match (&self.origin, self.sdk_reported_origin()) {
+            (_, Some(origin)) => format!("{origin} (wallet UI reports WalletConnect Verify match)"),
+            (Some(origin), None) => format!("{origin} (unverified domain)"),
+            (None, None) => "Unknown domain (unverified)".into(),
         }
     }
 }
 
 struct Grant {
+    expires_at: u32,
     address: Address,
     peer: Peer,
     chains: Vec<WalletConnectChainGrant>,
@@ -126,6 +166,8 @@ enum RequestPhase {
 
 pub(super) struct Preparation {
     key: RequestKey,
+    pub(super) peer: Peer,
+    pub(super) expires_at: u32,
     pub(super) address: Address,
     pub(super) chains: Vec<u32>,
     pub(super) cancelled: CancellationToken,
@@ -152,13 +194,19 @@ impl WalletConnectState {
         if grant.address.parse::<Address>().ok() != Some(address) {
             return Err("The active Ethereum account changed".into());
         }
+        let now = super::now();
+        self.prune_expired(now);
+        if grant.expires_at <= now {
+            return Err("The WalletConnect session expired".into());
+        }
         if self.grants.len() >= MAX_GRANTS || self.grants.contains_key(&grant.topic) {
             return Err("Disconnect a WalletConnect session before connecting another".into());
         }
-        let peer = Peer::from_grant(&grant);
+        let peer = Peer::from_grant(&grant)?;
         self.grants.insert(
             grant.topic,
             Grant {
+                expires_at: grant.expires_at,
                 address,
                 peer,
                 chains: grant.chains,
@@ -174,13 +222,18 @@ impl WalletConnectState {
         self.pending.take_if(|pending| pending.key.topic == topic);
     }
 
+    fn prune_expired(&mut self, now: u32) {
+        self.grants.retain(|_, grant| grant.expires_at > now);
+        self.cancel_pending_if(|pending| pending.expires_at <= now);
+    }
+
     pub(super) fn begin_request(
         &mut self,
         request: &WalletConnectRequest,
         address: Address,
         now: u32,
     ) -> Result<Preparation, String> {
-        self.cancel_pending_if(|pending| pending.expires_at <= now);
+        self.prune_expired(now);
         if self.pending.is_some() {
             return Err("Another WalletConnect request is awaiting review".into());
         }
@@ -196,13 +249,11 @@ impl WalletConnectState {
         {
             return Err("This account, network or method is outside the approved session".into());
         }
-        let mut peer = grant.peer.clone();
-        if let (true, Some(origin)) = (peer.verified, &request.verified_origin)
-            && peer.origin.as_ref() != Some(origin)
-        {
-            return Err("The verified dApp domain changed".into());
+        let expires_at = request.expires_at.min(grant.expires_at);
+        if expires_at <= now {
+            return Err("The WalletConnect request expired".into());
         }
-        peer.verified &= request.verified_origin.is_some();
+        let peer = grant.peer.for_request(request.verified_origin.as_deref())?;
 
         grant.requests.retain(|_, expiry| *expiry > now);
         if grant.requests.len() >= MAX_REQUESTS_PER_GRANT
@@ -210,9 +261,7 @@ impl WalletConnectState {
         {
             return Err("Duplicate request or session request limit reached".into());
         }
-        grant
-            .requests
-            .insert(request.id.clone(), request.expires_at);
+        grant.requests.insert(request.id.clone(), expires_at);
         let key = RequestKey {
             topic: request.topic.clone(),
             handle: request.handle.clone(),
@@ -222,14 +271,16 @@ impl WalletConnectState {
         self.pending = Some(PendingRequest {
             key: key.clone(),
             address,
-            peer,
+            peer: peer.clone(),
             chain: request.chain,
-            expires_at: request.expires_at,
+            expires_at,
             cancelled: cancelled.clone(),
             phase: RequestPhase::Preparing,
         });
         Ok(Preparation {
             key,
+            peer,
+            expires_at,
             address,
             chains: grant.chains.iter().map(|chain| chain.id).collect(),
             cancelled,

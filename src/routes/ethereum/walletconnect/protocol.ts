@@ -17,6 +17,7 @@ interface Peer {
 
 export interface ConnectedApp extends Peer {
   topic: string
+  expires_at: number
   chains: WalletConnectChainGrant[]
 }
 
@@ -99,42 +100,79 @@ export async function build_proposal(
     event.verifyContext,
     event.params.proposer.metadata,
   )
-  const { buildApprovedNamespaces } = await import('@walletconnect/utils')
-  const chains = settings.chains.map(({ id }) => `eip155:${id}`)
-  const namespaces = buildApprovedNamespaces({
-    proposal: event.params,
-    supportedNamespaces: {
-      eip155: {
-        chains,
-        methods: settings.methods,
-        events: ['accountsChanged', 'chainChanged'],
-        accounts: chains.map(chain => `${chain}:${address}`),
-      },
-    },
-  })
+  const supported_chains = new Set(settings.chains.map(({ id }) => id))
+  const allowed_events = ['accountsChanged', 'chainChanged']
+  const grants = new Map<number, WalletConnectChainGrant>()
+  for (const [required, scopes] of [
+    [true, event.params.requiredNamespaces],
+    [false, event.params.optionalNamespaces ?? {}],
+  ] as const) {
+    for (const [key, scope] of Object.entries(scopes)) {
+      const qualified = key.startsWith('eip155:')
+      if (key !== 'eip155' && !qualified) {
+        if (required)
+          throw new Error('The dApp requires an unsupported namespace.')
+        continue
+      }
+      if (qualified && scope.chains?.some(chain => chain !== key))
+        throw new Error('The dApp specified conflicting network permissions.')
+      const chains = qualified ? [key] : (scope.chains ?? [])
+      const methods = scope.methods.filter(method =>
+        settings.methods.includes(method),
+      )
+      const events = scope.events.filter(event =>
+        allowed_events.includes(event),
+      )
+      if (
+        required &&
+        (!chains.length ||
+          methods.length !== scope.methods.length ||
+          events.length !== scope.events.length)
+      )
+        throw new Error('The dApp requires unsupported network permissions.')
 
-  const methods_by_chain = new Map<number, Set<string>>()
-  for (const namespace of Object.values(namespaces)) {
-    for (const account of namespace.accounts) {
-      const id = chain_number(account.slice(0, account.lastIndexOf(':')))
-      const methods = methods_by_chain.get(id) ?? new Set<string>()
-      for (const method of namespace.methods) methods.add(method)
-      methods_by_chain.set(id, methods)
+      for (const chain of chains) {
+        const id = chain_number(chain)
+        if (!supported_chains.has(id)) {
+          if (required)
+            throw new Error('The dApp requires an unsupported network.')
+          continue
+        }
+        const grant = grants.get(id) ?? { id, methods: [], events: [] }
+        grant.methods = [...new Set([...grant.methods, ...methods])]
+        grant.events = [...new Set([...grant.events, ...events])]
+        grants.set(id, grant)
+      }
     }
   }
-  if (!methods_by_chain.size)
+  if (!grants.size)
     throw new Error('The dApp did not request a supported EVM network.')
 
-  return {
-    id: event.id,
-    peer,
-    address,
-    namespaces,
-    chains: [...methods_by_chain].map(([id, methods]) => ({
-      id,
-      methods: [...methods],
-    })),
+  const chains = [...grants.values()]
+  // Keep the standard EVM namespace unless combining its accounts would
+  // let WalletKit route a method or event to another chain.
+  const same = (a: string[], b: string[]) =>
+    a.length === b.length && a.every(item => b.includes(item))
+  const first = chains[0]
+  const uniform = chains.every(
+    grant =>
+      same(first.methods, grant.methods) && same(first.events, grant.events),
+  )
+  const namespaces: Namespaces = {}
+  for (const { id, methods, events } of chains) {
+    const chain = `eip155:${id}`
+    const key = uniform ? 'eip155' : chain
+    namespaces[key] ??= {
+      accounts: [],
+      chains: [],
+      methods,
+      events,
+    }
+    const namespace = namespaces[key]
+    namespace.accounts.push(`${chain}:${address}`)
+    namespace.chains?.push(chain)
   }
+  return { id: event.id, peer, address, namespaces, chains }
 }
 
 export function request_payload(

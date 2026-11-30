@@ -210,6 +210,9 @@ export class WalletConnectVM {
   private async on_proposal(client: WalletConnectRelay, event: ProposalEvent) {
     if (this.proposal?.id === event.id) return
     const { settings, address, pairing } = this
+    this.sessions = this.sessions.filter(
+      session => session.expires_at * 1000 > Date.now(),
+    )
 
     try {
       if (
@@ -279,7 +282,7 @@ export class WalletConnectVM {
     client: WalletConnectRelay,
     proposal: Proposal,
   ) {
-    const { topic } = await client.approveSession({
+    const { topic, expiry } = await client.approveSession({
       id: proposal.id,
       namespaces: proposal.namespaces,
     })
@@ -291,7 +294,10 @@ export class WalletConnectVM {
           topic,
           address: proposal.address,
           origin: proposal.peer.origin,
-          verified: proposal.peer.verified,
+          sdk_verified_origin: proposal.peer.verified
+            ? proposal.peer.origin
+            : null,
+          expires_at: expiry,
           chains: proposal.chains,
         })
         .then(unwrap_result)
@@ -299,7 +305,12 @@ export class WalletConnectVM {
         throw new Error('Wallet context changed.')
       this.sessions = [
         ...this.sessions,
-        { ...proposal.peer, topic, chains: proposal.chains },
+        {
+          ...proposal.peer,
+          topic,
+          chains: proposal.chains,
+          expires_at: expiry,
+        },
       ]
     } catch (error) {
       await this.remove_session(client, topic)
@@ -534,7 +545,16 @@ export class WalletConnectVM {
       })
       if (client !== this.client) return
 
-      if (outcome.kind === 'chain_switched') {
+      const session = this.sessions.find(
+        session => session.topic === event.topic,
+      )
+      if (
+        outcome.kind === 'chain_switched' &&
+        session?.chains.some(
+          grant =>
+            grant.id === outcome.chain && grant.events.includes('chainChanged'),
+        )
+      ) {
         await client.emitSessionEvent({
           topic: event.topic,
           chainId: `eip155:${outcome.chain}`,
