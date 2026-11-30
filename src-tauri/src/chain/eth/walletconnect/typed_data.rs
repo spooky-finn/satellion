@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use alloy::primitives::{B256, U256, hex};
+use alloy::primitives::{Address, B256, U256, hex};
 use alloy_dyn_abi::eip712::TypedData;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -310,7 +310,87 @@ pub(super) fn review_typed_data(
         .map_err(|_| "Could not hash the typed data".into())
 }
 
-pub(super) fn review_message(message: &[u8]) -> Result<String, String> {
+/// Verify a recognizable ERC-4361 login against the WalletKit session. The
+/// caller signs the original bytes, including an explicitly supplied scheme.
+pub(super) fn sign_in_origin(
+    text: &str,
+    sdk_origin: Option<&str>,
+    signer: Address,
+    chain: u32,
+) -> Result<Option<String>, String> {
+    const MARKER: &str = "wants you to sign in with your Ethereum account";
+    if !text.contains(MARKER) {
+        return Ok(None);
+    }
+    let invalid = "Malformed Sign-In with Ethereum message";
+    let (header, _) = text.split_once('\n').ok_or(invalid)?;
+    let authority = header
+        .strip_suffix(" wants you to sign in with your Ethereum account:")
+        .ok_or(invalid)?;
+    let explicit = authority.split_once("://");
+    let (scheme, authority) = explicit.unwrap_or(("https", authority));
+    if !scheme.eq_ignore_ascii_case("https") || authority.contains(['@', '/', '?', '#', '\\', '%'])
+    {
+        return Err("Sign-in requires an HTTPS relying-party origin".into());
+    }
+    let origin = tauri::Url::parse(&format!("https://{authority}")).map_err(|_| invalid)?;
+    let origin = origin.origin().ascii_serialization();
+    if Some(origin.as_str()) != sdk_origin {
+        return Err(
+            "The sign-in domain does not match a verified WalletConnect request origin".into(),
+        );
+    }
+    // siwe 0.6.1 parses the implicit-scheme form. Round-tripping also checks
+    // the empty lines it skips, preserving the exact statement and resources.
+    let implicit = if explicit.is_some() {
+        &text[scheme.len() + 3..]
+    } else {
+        text
+    };
+    let login: siwe::Message = implicit.parse().map_err(|_| invalid)?;
+    if login.to_string() != implicit
+        || !login.nonce.bytes().all(|c| c.is_ascii_alphanumeric())
+        || login.statement.as_ref().is_some_and(|s| {
+            s.bytes()
+                .any(|c| !(c.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;= ".contains(&c)))
+        })
+        || login
+            .request_id
+            .as_deref()
+            .is_some_and(|id| !valid_request_id(id))
+    {
+        return Err(invalid.into());
+    }
+    if Address::from(login.address) != signer || login.chain_id != u64::from(chain) {
+        return Err("The sign-in account or network differs from the approved request".into());
+    }
+    if !login.valid_now() {
+        return Err("This sign-in request is outside its validity period".into());
+    }
+    Ok(Some(origin))
+}
+
+fn valid_request_id(id: &str) -> bool {
+    let mut bytes = id.bytes();
+    while let Some(c) = bytes.next() {
+        if c == b'%' {
+            if !(0..2).all(|_| bytes.next().is_some_and(|d| d.is_ascii_hexdigit())) {
+                return false;
+            }
+        } else if !(c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&c)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn review_message(
+    message: &[u8],
+    sdk_origin: Option<&str>,
+    signer: Address,
+    chain: u32,
+    review: &mut WalletConnectReview,
+) -> Result<(), String> {
     if message.len() > 1024 {
         return Err("Message is too large to review safely".into());
     }
@@ -323,10 +403,21 @@ pub(super) fn review_message(message: &[u8]) -> Result<String, String> {
     {
         return Err("WalletConnect requires printable ASCII for personal_sign".into());
     }
-    Ok(format!(
+    if let Some(origin) = sign_in_origin(text, sdk_origin, signer, chain)? {
+        review.title = "Sign in with Ethereum".into();
+        review.fields.push(("Relying party".into(), origin));
+    } else {
+        review.title = "Sign message".into();
+        review.fields.push((
+            "Signature scope".into(),
+            "Any service that accepts this message can verify the signature.".into(),
+        ));
+    }
+    review.details = Some(format!(
         "Message supplied by the dApp\n{text}\n\nExact bytes: 0x{}",
         hex::encode(message)
-    ))
+    ));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -370,6 +461,22 @@ mod tests {
     }
 
     #[test]
+    fn typed_data_object_and_json_text_sign_the_same_large_allowance() {
+        let large = (U256::from(1) << 200_usize).to_string();
+        let payload = json!({
+            "types": { "Order": [{"name":"allowance","type":"uint256"}] },
+            "primaryType": "Order", "domain": {"chainId":"1"}, "message": {"allowance": &large}
+        });
+        let mut display = review();
+        let hash = review_typed_data(&payload, 1, &mut display).unwrap();
+        assert!(display.details.unwrap().contains(&large));
+        assert_eq!(
+            hash,
+            review_typed_data(&json!(payload.to_string()), 1, &mut review()).unwrap()
+        );
+    }
+
+    #[test]
     fn walletconnect_eip712_bounds_schema_expansion_before_hashing() {
         let mut types = serde_json::Map::new();
         for i in 0..9 {
@@ -392,6 +499,57 @@ mod tests {
         assert_eq!(
             review_typed_data(&data, 1, &mut review()).unwrap_err(),
             "EIP-712 types exceed the maximum complexity",
+        );
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+    use alloy::primitives::Address;
+
+    const LOGIN: &str = "example.org wants you to sign in with your Ethereum account:\n0x1000000000000000000000000000000000000000\n\n\nURI: https://example.org/login\nVersion: 1\nChain ID: 1\nNonce: AbCd0123\nIssued At: 2025-02-17T18:00:00Z";
+    #[test]
+    fn sign_in_binds_origin_account_and_chain() {
+        let account: Address = "0x1000000000000000000000000000000000000000"
+            .parse()
+            .unwrap();
+        for origin in [
+            None,
+            Some("https://login.example.org"),
+            Some("http://example.org"),
+            Some("https://example.org:8443"),
+        ] {
+            assert!(sign_in_origin(LOGIN, origin, account, 1).is_err());
+        }
+        let verified = Some("https://example.org");
+        assert_eq!(
+            sign_in_origin(LOGIN, verified, account, 1)
+                .unwrap()
+                .as_deref(),
+            verified
+        );
+        assert!(
+            sign_in_origin(
+                &LOGIN.replacen("example.org", "https://example.org:443", 1),
+                verified,
+                account,
+                1
+            )
+            .is_ok()
+        );
+        assert!(sign_in_origin(LOGIN, verified, Address::ZERO, 1).is_err());
+        assert!(sign_in_origin(LOGIN, verified, account, 8453).is_err());
+        for malformed in [
+            LOGIN.replace("AbCd0123", "a?cd0123"),
+            LOGIN.replace("\n\n\n", "\nignored\n\n"),
+            LOGIN.replace("Version: 1", "Version: 2"),
+        ] {
+            assert!(sign_in_origin(&malformed, verified, account, 1).is_err());
+        }
+        assert_eq!(
+            sign_in_origin("An ordinary\nmessage", None, account, 1).unwrap(),
+            None
         );
     }
 }

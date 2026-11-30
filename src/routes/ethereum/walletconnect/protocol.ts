@@ -198,7 +198,99 @@ export function request_payload(
     chain,
     verified_origin: peer.verified ? peer.origin : null,
     method: request.method,
-    params_json: JSON.stringify(request.params ?? []),
+    params_json: serialize_parameters(request.method, request.params ?? []),
     expires_at,
   }
+}
+
+type JsonRecord = Record<string, unknown>
+function is_record(value: unknown): value is JsonRecord {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+// WalletKit decodes large JSON integers as bigint. Only a declared integer
+// can be rewritten as a decimal string without changing the signed value.
+function typed_integer_values(
+  value: unknown,
+  kind: string,
+  types: JsonRecord,
+  depth = 0,
+): unknown {
+  if (depth > 16)
+    throw new Error('Typed data exceeds the supported nesting depth.')
+  if (typeof value === 'bigint') {
+    if (!/^u?int\d+$/.test(kind))
+      throw new Error('Unexpected bigint in typed data.')
+    return value.toString()
+  }
+  if (Array.isArray(value)) {
+    const element = kind.match(/^(.*)\[\d*\]$/)?.[1] ?? ''
+    return value.map(item =>
+      typed_integer_values(item, element, types, depth + 1),
+    )
+  }
+  if (!is_record(value)) return value
+  const fields = Object.hasOwn(types, kind) ? types[kind] : undefined
+  const kinds = new Map<string, string>()
+  if (Array.isArray(fields)) {
+    for (const field of fields) {
+      if (
+        is_record(field) &&
+        typeof field.name === 'string' &&
+        typeof field.type === 'string'
+      ) {
+        kinds.set(field.name, field.type)
+      }
+    }
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([name, item]) => [
+      name,
+      typed_integer_values(item, kinds.get(name) ?? '', types, depth + 1),
+    ]),
+  )
+}
+
+function serialize_parameters(method: string, params: unknown): string {
+  if (
+    method === 'eth_signTypedData_v4' &&
+    Array.isArray(params) &&
+    params.length === 2
+  ) {
+    const [signer, payload] = params
+    if (
+      is_record(payload) &&
+      is_record(payload.types) &&
+      typeof payload.primaryType === 'string'
+    ) {
+      const domain = is_record(payload.domain)
+        ? {
+            ...payload.domain,
+            ...(typeof payload.domain.chainId === 'bigint'
+              ? { chainId: payload.domain.chainId.toString() }
+              : {}),
+          }
+        : payload.domain
+      params = [
+        signer,
+        {
+          ...payload,
+          domain,
+          message: typed_integer_values(
+            payload.message,
+            payload.primaryType,
+            payload.types,
+          ),
+        },
+      ]
+    }
+  }
+  return JSON.stringify(params, (_, value) => {
+    if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+      throw new Error(
+        'Request contains a number that cannot be represented exactly.',
+      )
+    }
+    return value
+  })
 }

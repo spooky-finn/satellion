@@ -101,7 +101,7 @@ pub(super) async fn prepare_request(
         _ = access.cancelled() => Err("The wallet locked during request preparation".into()),
         _ = preparation.cancelled.cancelled() => return Err("WalletConnect request was cancelled during preparation".into()),
         _ = tokio::time::sleep(time_remaining(preparation.expires_at)) => Err("The WalletConnect request expired".into()),
-        result = prepare_action(request, &url, preparation.address, &preparation.chains) => result,
+        result = prepare_action(request, &url, preparation.address, &preparation.chains, preparation.peer.sdk_reported_origin()) => result,
     };
     let config = config.lock().await;
     let settings = WalletConnectConfig::enabled(&config)?;
@@ -121,6 +121,7 @@ async fn prepare_action(
     url: &str,
     address: Address,
     chains: &[u32],
+    sdk_origin: Option<&str>,
 ) -> Result<PreparedRequest, String> {
     let params: Vec<Value> = serde_json::from_str(&request.params_json)
         .map_err(|_| "Invalid WalletConnect parameters")?;
@@ -198,12 +199,7 @@ async fn prepare_action(
                 .ok_or("Expected a hex-encoded message")?
                 .parse()
                 .map_err(|_| "Invalid hex-encoded message")?;
-            review.title = "Sign message".into();
-            review.fields.push((
-                "Signature scope".into(),
-                "Any service that accepts this message can verify the signature.".into(),
-            ));
-            review.details = Some(typed_data::review_message(&message)?);
+            typed_data::review_message(&message, sdk_origin, address, request.chain, &mut review)?;
             Action::Message(message)
         }
         ("eth_signTypedData_v4", [from, payload]) => {

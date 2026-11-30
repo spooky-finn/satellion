@@ -15,6 +15,24 @@ pub fn visible_text(text: &str) -> String {
     visible
 }
 
+fn review_lines(detail: &str) -> Result<Vec<String>, String> {
+    const MAX_LINES: usize = 12 * 12;
+    let detail = visible_text(detail);
+    let mut lines = Vec::new();
+    for line in detail.split('\n') {
+        if line.is_empty() {
+            lines.push(String::new());
+        }
+        lines.extend(line.as_bytes().chunks(72).map(|part| {
+            String::from_utf8(part.to_vec()).expect("escaped native dialog text is ASCII")
+        }));
+        if lines.len() > MAX_LINES {
+            return Err("Request exceeds the native review limit of 12 pages".into());
+        }
+    }
+    Ok(lines)
+}
+
 pub async fn confirm(
     app: &AppHandle,
     title: &str,
@@ -28,17 +46,7 @@ pub async fn confirm(
     let window = app
         .get_webview_window("main")
         .ok_or("The wallet window is unavailable")?;
-    let detail = visible_text(detail);
-    let mut lines: Vec<String> = Vec::new();
-    for line in detail.split('\n') {
-        if line.is_empty() {
-            lines.push(String::new());
-        }
-        lines.extend(line.as_bytes().chunks(72).map(|part| {
-            // visible_text emits only ASCII.
-            String::from_utf8(part.to_vec()).expect("ASCII dialog text")
-        }));
-    }
+    let lines = review_lines(detail)?;
     let pages = lines.chunks(12);
     let total = pages.len();
     for (index, page) in pages.enumerate() {
@@ -90,4 +98,15 @@ pub async fn confirm(
     }
     ensure_active()?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounds_pages_after_escaping_and_line_wrapping() {
+        assert!(review_lines("A normal message\n\nSecond paragraph.").is_ok());
+        assert!(review_lines(&"\n".repeat(144)).is_err());
+        assert!(review_lines(&"x".repeat(72 * 144 + 1)).is_err());
+    }
 }
