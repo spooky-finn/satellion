@@ -132,6 +132,26 @@ pub async fn walletconnect_approve(
     .await
 }
 
+pub(crate) async fn dispatch_publication(
+    config: &Config,
+    sk: &SK,
+    topic: &str,
+    id: &str,
+    handle: &str,
+    send: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    WalletConnectConfig::enabled(config)?;
+    let mut keeper = sk.lock().await;
+    let access = keeper.unexpired_session()?.access().clone();
+    keeper.with_current_session(&access, |session| {
+        let address = active_address(session)?;
+        session
+            .walletconnect
+            .publication(topic, id, handle, address, now())?;
+        send()
+    })
+}
+
 /// Check the original native grant before publishing a sensitive response.
 #[specta::specta]
 #[tauri::command]

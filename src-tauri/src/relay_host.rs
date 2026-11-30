@@ -17,14 +17,84 @@ use crate::{config::Config, session::SK};
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RelayCommand {
-    Init { id: u64, project: String },
-    Pair { id: u64, args: Value },
-    Approve { id: u64, args: Value },
-    Reject { id: u64, args: Value },
-    Respond { id: u64, args: Value },
-    Emit { id: u64, args: Value },
-    Disconnect { id: u64, topic: String },
-    Notify { id: u64 },
+    Init {
+        id: u64,
+        project: String,
+    },
+    Pair {
+        id: u64,
+        args: Value,
+    },
+    Approve {
+        id: u64,
+        args: Value,
+    },
+    Reject {
+        id: u64,
+        args: Value,
+    },
+    Respond {
+        id: u64,
+        args: Value,
+        fingerprint: Option<String>,
+        #[serde(skip_serializing)]
+        handle: Option<String>,
+    },
+    Emit {
+        id: u64,
+        args: Value,
+    },
+    Disconnect {
+        id: u64,
+        topic: String,
+    },
+    Notify {
+        id: u64,
+    },
+}
+
+impl RelayCommand {
+    /// Hold native grant and session revocation locks through the channel send.
+    pub(crate) async fn dispatch(
+        self,
+        config: &Config,
+        sk: &SK,
+        send: impl FnOnce(Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Self::Respond { args, handle, .. } = &self {
+            let response = args
+                .get("response")
+                .and_then(Value::as_object)
+                .ok_or("Invalid WalletConnect response")?;
+            if response.contains_key("result")
+                || response.get("error").and_then(|e| e.get("data")).is_some()
+            {
+                let topic = args
+                    .get("topic")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing response topic")?
+                    .to_owned();
+                let id = response
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or("Missing response ID")?
+                    .to_string();
+                let handle = handle
+                    .clone()
+                    .ok_or("Missing WalletConnect request handle")?;
+                return crate::eth::walletconnect::dispatch_publication(
+                    config,
+                    sk,
+                    &topic,
+                    &id,
+                    &handle,
+                    || send(self),
+                )
+                .await;
+            }
+        }
+        send(self)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -34,6 +104,7 @@ pub enum RelayMessage {
     Ok { id: u64 },
     Approved { id: u64, session: Value },
     Error { id: u64 },
+    ChangedRequest { id: u64 },
     Proposal { event: Value },
     Request { event: Value, expiry: u64 },
     InvalidRequest { topic: String, id: u64, expiry: u64 },
@@ -183,17 +254,23 @@ pub async fn walletconnect_host_message(
 #[tauri::command]
 pub async fn walletconnect_host_send(
     hosts: State<'_, RelayHost>,
+    config: State<'_, Mutex<Config>>,
+    sk: State<'_, SK>,
     context: String,
     command: RelayCommand,
 ) -> Result<(), String> {
+    let config = config.lock().await;
     let current = hosts.0.lock().await;
-    current
+    let relay = current
         .as_ref()
         .filter(|h| h.window.label() == format!("wc-relay-{context}"))
         .and_then(|h| h.relay.as_ref())
-        .ok_or("Inactive WalletConnect host")?
-        .send(command)
-        .map_err(|e| e.to_string())
+        .ok_or("Inactive WalletConnect host")?;
+    command
+        .dispatch(&config, &sk, |cmd| {
+            relay.send(cmd).map_err(|e| e.to_string())
+        })
+        .await
 }
 
 #[tauri::command]

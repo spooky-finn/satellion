@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 
+import { request_fingerprint } from '../src/routes/ethereum/walletconnect/relay-wire.ts'
 import { attach_relay } from '../src/routes/ethereum/walletconnect/relay-sdk.ts'
 
 test('offline relay retirement detaches SDK listeners and closes the transport', async () => {
@@ -257,4 +258,43 @@ test('unreviewable requests reach the wallet response queue with only their sess
   assert.deepEqual(messages.slice(0, 3), [1, 2, 3].map(id => ({type: 'invalid_request', topic, id, expiry})))
   assert.equal(messages[3].type, 'request')
   assert.equal(messages[3].event.id, 4)
+})
+
+test('publication checks the SDK pending request even when a duplicate event was suppressed', async () => {
+  const topic = '1'.repeat(64)
+  const request = { topic, id: 13, params: { chainId: 'eip155:1', request: {
+    method: 'personal_sign', params: ['0x616263'], expiryTimestamp: 1234,
+  } } }
+  const fingerprint = await request_fingerprint(request)
+  let pending = structuredClone(request)
+  let online = false
+  const published = []
+  const client = Object.assign(new EventEmitter(), {
+    engine: { signClient: { events: new EventEmitter() } },
+    getPendingSessionRequests: () => [pending],
+    pair() {}, approveSession() {}, rejectSession() {}, emitSessionEvent() {},
+    async respondSessionRequest(params) {
+      if (!online) throw new Error('offline')
+      published.push(params.response)
+    },
+  })
+  const relay = attach_relay(client, { request() {} }, new AbortController())
+  const response = { topic, response: { id: 13, jsonrpc: '2.0', result: 'signature' } }
+  client.emit('session_request', request)
+  await assert.rejects(relay.respondSessionRequest(response, fingerprint), /offline/)
+  // SignClient.setPendingSessionRequest updates the store even when its
+  // emittedSessionRequests Set suppresses another callback for this ID.
+  pending.params.request.params = ['0x646566']
+  online = true
+  await assert.rejects(relay.respondSessionRequest(response, fingerprint))
+  assert.equal(published.length, 1)
+  assert.equal(published[0].result, undefined)
+  assert.ok(published[0].error)
+  pending = { ...request, topic: '2'.repeat(64) }
+  await assert.rejects(relay.respondSessionRequest(response, fingerprint))
+  assert.equal(published.length, 1, 'a stale reply cannot settle another session')
+  pending = structuredClone(request)
+  client.emit('session_request', pending)
+  await relay.respondSessionRequest(response, fingerprint)
+  assert.deepEqual(published.at(-1), response.response)
 })

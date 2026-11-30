@@ -1,9 +1,10 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 import type { SdkRelay } from './relay-sdk'
 import {
+  ChangedRequest,
+  forward_request,
   type RelayCommand,
   type RelayMessage,
-  forward_request,
 } from './relay-wire'
 
 const post = (message: RelayMessage) =>
@@ -59,7 +60,7 @@ async function handle(cmd: RelayCommand) {
         await sdk.rejectSession(cmd.args)
         break
       case 'respond':
-        await sdk.respondSessionRequest(cmd.args)
+        await sdk.respondSessionRequest(cmd.args, cmd.fingerprint)
         break
       case 'emit':
         await sdk.emitSessionEvent(cmd.args)
@@ -76,7 +77,12 @@ async function handle(cmd: RelayCommand) {
 }
 const channel = new Channel<RelayCommand>(cmd => {
   void handle(cmd)
-    .catch(() => post({ type: 'error', id: cmd.id }))
+    .catch(error =>
+      post({
+        type: error instanceof ChangedRequest ? 'changed_request' : 'error',
+        id: cmd.id,
+      }),
+    )
     .catch(() => {})
 })
 // Rust authenticates the WebView before it allows any SDK code to load.

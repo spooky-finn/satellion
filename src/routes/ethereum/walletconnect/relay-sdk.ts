@@ -1,17 +1,20 @@
 import type { IWalletKit, WalletKitTypes } from '@reown/walletkit'
 import type { IKeyValueStorage } from '@walletconnect/keyvaluestorage'
 
+import {
+  ChangedRequest,
+  type Respond,
+  request_fingerprint,
+} from './relay-wire.ts'
+
 const disconnected = { code: 6000, message: 'Wallet disconnected' }
 
 export interface SdkRelay
   extends Pick<
     IWalletKit,
-    | 'pair'
-    | 'approveSession'
-    | 'rejectSession'
-    | 'respondSessionRequest'
-    | 'emitSessionEvent'
+    'pair' | 'approveSession' | 'rejectSession' | 'emitSessionEvent'
   > {
+  respondSessionRequest: Respond
   session: (
     topic: string,
   ) => ReturnType<IWalletKit['getActiveSessions']>[string] | undefined
@@ -61,7 +64,39 @@ export function attach_relay(
     pair: client.pair.bind(client),
     approveSession: client.approveSession.bind(client),
     rejectSession: client.rejectSession.bind(client),
-    respondSessionRequest: client.respondSessionRequest.bind(client),
+    async respondSessionRequest(args, fingerprint) {
+      const { topic, response } = args
+      // SignClient replaces its pending entry before it deduplicates the UI
+      // event. Its respond() validates only the ID and topic.
+      if ('result' in response || response.error.data !== undefined) {
+        if (!fingerprint) throw new ChangedRequest()
+        const pending = () =>
+          client.getPendingSessionRequests().find(p => p.id === response.id)
+        const request = pending()
+        if (!request) throw new ChangedRequest()
+        const matches =
+          request.topic === topic &&
+          (await request_fingerprint(request).catch(() => '')) === fingerprint
+        if (!matches || pending() !== request) {
+          const current = pending()
+          if (current?.topic === topic) {
+            await client.respondSessionRequest({
+              topic,
+              response: {
+                id: response.id,
+                jsonrpc: '2.0',
+                error: {
+                  code: -32600,
+                  message: 'Request ID reused with different details',
+                },
+              },
+            })
+          }
+          throw new ChangedRequest()
+        }
+      }
+      await client.respondSessionRequest(args)
+    },
     emitSessionEvent: client.emitSessionEvent.bind(client),
     session: topic => client.getActiveSessions()[topic],
     disconnect: topic =>

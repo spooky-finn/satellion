@@ -1,21 +1,21 @@
-import { Channel, invoke } from '@tauri-apps/api/core'
 import type { IWalletKit, WalletKitTypes } from '@reown/walletkit'
+import { Channel, invoke } from '@tauri-apps/api/core'
 import {
+  ChangedRequest,
   decode_params,
-  valid_proposal,
-  valid_request,
-  valid_session,
   type Operation,
   type RelayMessage,
   type RelaySession,
+  type Respond,
   type Transport,
+  valid_proposal,
+  valid_request,
+  valid_session,
 } from './relay-wire.ts'
 
 export interface WalletConnectRelay
-  extends Pick<
-    IWalletKit,
-    'pair' | 'rejectSession' | 'respondSessionRequest' | 'emitSessionEvent'
-  > {
+  extends Pick<IWalletKit, 'pair' | 'rejectSession' | 'emitSessionEvent'> {
+  respondSessionRequest: Respond
   readonly ready: Promise<void>
   approveSession(
     args: Parameters<IWalletKit['approveSession']>[0],
@@ -114,11 +114,14 @@ export function create_relay(
         return
       case 'ok':
       case 'approved':
+      case 'changed_request':
       case 'error': {
         const pending = requests.get(msg.id)
         if (!pending) return
         requests.delete(msg.id)
-        if (
+        if (msg.type === 'changed_request') {
+          pending.reject(new ChangedRequest())
+        } else if (
           msg.type === 'error' ||
           (msg.type === 'approved') !== pending.approve
         ) {
@@ -192,8 +195,8 @@ export function create_relay(
     rejectSession: async args => {
       await call({ type: 'reject', args })
     },
-    respondSessionRequest: async args => {
-      await call({ type: 'respond', args })
+    respondSessionRequest: async (args, fingerprint, handle) => {
+      await call({ type: 'respond', args, fingerprint, handle })
     },
     emitSessionEvent: async args => {
       await call({ type: 'emit', args })

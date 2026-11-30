@@ -18,8 +18,9 @@ import {
   request_payload,
   verified_peer,
 } from '../walletconnect/protocol'
-import { WalletConnectResponses } from '../walletconnect/responses'
 import { open_relay, type WalletConnectRelay } from '../walletconnect/relay'
+import { request_fingerprint } from '../walletconnect/relay-wire.ts'
+import { WalletConnectResponses } from '../walletconnect/responses'
 
 type PendingRequest = Request & {
   kind: 'request'
@@ -439,18 +440,7 @@ export class WalletConnectVM {
         expiry,
         handle,
       )
-      const digest = await crypto.subtle.digest(
-        'SHA-256',
-        new TextEncoder().encode(
-          JSON.stringify([
-            payload.chain,
-            payload.method,
-            payload.verified_origin,
-            payload.params_json,
-          ]),
-        ),
-      )
-      const fingerprint = Array.from(new Uint8Array(digest)).join(',')
+      const fingerprint = await request_fingerprint(event)
       if (client !== this.client || !this.sessions.includes(app)) return
       if (await this.responses.retry(event.topic, event.id, fingerprint)) return
       if (
@@ -717,13 +707,12 @@ export class WalletConnectVM {
         address === this.address &&
         !!client.session(topic),
       publish: async active => {
-        if (handle) {
-          await commands
-            .walletconnectPublication(topic, String(id), handle, false)
-            .then(unwrap_result)
-          if (!active()) return
-        }
-        await client.respondSessionRequest({ topic, response })
+        if (!active()) return
+        await client.respondSessionRequest(
+          { topic, response },
+          fingerprint,
+          handle,
+        )
         if (!active()) return
         if (this.error === pending_response) this.error = ''
         if (acknowledged) return
@@ -744,8 +733,8 @@ export class WalletConnectVM {
               this.error = 'The relay could not publish the session event.'
           })
       },
-      delayed: () => {
-        this.error = pending_response
+      delayed: error => {
+        this.error = error?.message ?? pending_response
       },
     })
   }

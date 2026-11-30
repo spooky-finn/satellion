@@ -5,6 +5,17 @@ type Args<M extends keyof IWalletKit> = IWalletKit[M] extends (
 ) => unknown
   ? A
   : never
+export type Respond = (
+  args: Args<'respondSessionRequest'>,
+  fingerprint?: string,
+  handle?: string,
+) => Promise<void>
+export class ChangedRequest extends Error {
+  constructor() {
+    super('The dApp reused a request ID with different details.')
+  }
+}
+
 type FullSession = Awaited<ReturnType<IWalletKit['approveSession']>>
 export type RelaySession = Pick<
   FullSession,
@@ -18,7 +29,12 @@ export type Operation =
   | { type: 'pair'; args: Args<'pair'> }
   | { type: 'approve'; args: Args<'approveSession'> }
   | { type: 'reject'; args: Args<'rejectSession'> }
-  | { type: 'respond'; args: Args<'respondSessionRequest'> }
+  | {
+      type: 'respond'
+      args: Args<'respondSessionRequest'>
+      fingerprint?: string
+      handle?: string
+    }
   | { type: 'emit'; args: Args<'emitSessionEvent'> }
   | { type: 'disconnect'; topic: string }
   | { type: 'notify' }
@@ -26,7 +42,7 @@ export type Operation =
 export type RelayCommand = Operation & { id: number }
 export type RelayMessage =
   | { type: 'ready' }
-  | { type: 'ok' | 'error'; id: number }
+  | { type: 'ok' | 'error' | 'changed_request'; id: number }
   | { type: 'approved'; id: number; session: RelaySession }
   | { type: 'proposal'; event: WalletKitTypes.SessionProposal }
   | { type: 'request'; event: WalletKitTypes.SessionRequest; expiry: number }
@@ -134,6 +150,29 @@ export function encode_params(v: unknown, depth = 0): unknown {
     ]
   throw new Error('Unsupported request value.')
 }
+/** Compute in both realms so the response is bound to what the user reviewed. */
+export async function request_fingerprint(
+  event: Pick<WalletKitTypes.SessionRequest, 'params' | 'verifyContext'>,
+) {
+  const { request, chainId } = event.params
+  const verify = event.verifyContext?.verified
+  const identity = JSON.stringify([
+    chainId,
+    request.method,
+    encode_params(request.params ?? []),
+    verify?.origin,
+    verify?.validation,
+    verify?.isScam ?? false,
+  ])
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(identity),
+  )
+  return Array.from(new Uint8Array(digest), byte =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('')
+}
+
 export function decode_params(v: unknown, depth = 0): unknown {
   if (depth > 64) throw new Error('Request is too deeply nested.')
   if (

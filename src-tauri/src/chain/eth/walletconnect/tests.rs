@@ -859,6 +859,26 @@ async fn approves_exact_contract_call_once_on_anvil() {
         address
     );
 
+    let response_command = |handle: &str| -> crate::relay_host::RelayCommand {
+        serde_json::from_value(json!({
+            "type": "respond", "id": 7,
+            "args": {"topic": topic, "response": {"id": 14, "jsonrpc":"2.0", "result": signature}},
+            "fingerprint": "test", "handle": handle,
+        }))
+        .unwrap()
+    };
+    response_command(&verified.handle)
+        .dispatch(&*config.lock().await, &sk, |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(
+        response_command("stale")
+            .dispatch(&*config.lock().await, &sk, |_| panic!(
+                "stale handle dispatched"
+            ))
+            .await
+            .is_err()
+    );
     prepare_request(&message("5"), &config, &sk, &db)
         .await
         .unwrap();
@@ -869,6 +889,14 @@ async fn approves_exact_contract_call_once_on_anvil() {
     })
     .await;
     assert!(interrupted.is_err());
+    assert!(
+        response_command(&verified.handle)
+            .dispatch(&*config.lock().await, &sk, |_| panic!(
+                "locked session dispatched"
+            ))
+            .await
+            .is_err()
+    );
     drop(db);
     std::fs::remove_file(path).unwrap();
 }

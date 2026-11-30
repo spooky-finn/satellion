@@ -9,7 +9,7 @@ async function approved_session(t) {
   const topic = '1'.repeat(64)
   const expiry = Math.floor(Date.now() / 1000) + 120
   const hash = '0x' + 'ab'.repeat(32)
-  const calls = { prepares: 0, approvals: 0, responses: [], published: [] }
+  const calls = { prepares: 0, approvals: 0, responses: [], publications: [], published: [] }
   commands.walletconnectApprove = async () => {
     calls.approvals++
     return ok({ kind: 'submitted', hash })
@@ -28,7 +28,8 @@ async function approved_session(t) {
   const relay = {
     online: false,
     session: () => ({ expiry, peer: { metadata: peer } }),
-    async respondSessionRequest(params) {
+    async respondSessionRequest(params, fingerprint, handle) {
+      calls.publications.push({ fingerprint, handle })
       calls.responses.push(params)
       if (!relay.online) throw new Error('offline')
     },
@@ -54,6 +55,7 @@ async function approved_session(t) {
 test('a failed relay response is republished with no second approval, releasing the next request', async t => {
   const { vm, relay, calls, make_event, expiry, hash } = await approved_session(t)
   assert.equal(calls.responses.length, 1)
+  assert.match(calls.publications[0].handle, /^[a-f0-9]{32}$/)
   assert.deepEqual(calls.published, [])
   relay.online = true
   await new Promise(resolve => setTimeout(resolve, 1250))
@@ -82,7 +84,7 @@ test('an original request retry reuses the terminal response, and a new account 
   assert.equal(calls.responses.length, 2)
 })
 
-test('a reused ID with changed payment details cannot receive the cached hash', async t => {
+test('a reused ID with different details preserves the original terminal response', async t => {
   const { vm, relay, calls, make_event, expiry } = await approved_session(t)
   relay.online = true
   const altered = make_event(1)
@@ -90,7 +92,10 @@ test('a reused ID with changed payment details cannot receive the cached hash', 
   await vm.on_request(relay, altered, expiry)
   assert.equal(calls.responses.length, 2)
   assert.ok(calls.responses.at(-1).response.error)
+  await vm.on_request(relay, make_event(1), expiry)
+  assert.equal(calls.responses.at(-1).response.result, calls.responses[0].response.result)
   assert.equal(calls.prepares, 1)
+  assert.equal(calls.approvals, 1)
 })
 
 test('disconnect removes failed responses before the relay comes back', async t => {

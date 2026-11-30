@@ -1,3 +1,5 @@
+import { ChangedRequest } from './relay-wire.ts'
+
 // WalletKit retains the head of its request queue when publication throws.
 // Retry only the terminal response, within the original session and deadline.
 interface ResponseEntry {
@@ -6,12 +8,13 @@ interface ResponseEntry {
   expires_at: number
   active: () => boolean
   publish: (active: () => boolean) => Promise<void>
-  delayed: () => void
+  delayed: (error?: ChangedRequest) => void
   expiry_timer?: ReturnType<typeof setTimeout>
   retry_timer?: ReturnType<typeof setTimeout>
   release?: () => void
   flight?: Promise<void>
   retry_ms: number
+  paused: boolean
   published: boolean
 }
 
@@ -31,7 +34,14 @@ export class WalletConnectResponses {
       'topic' | 'fingerprint' | 'expires_at' | 'active' | 'publish' | 'delayed'
     >,
   ) {
-    const key = `${options.topic}/${id}`
+    let key = `${options.topic}/${id}`
+    const original = this.entries.get(key)
+    if (original?.fingerprint && options.fingerprint !== original.fingerprint) {
+      // A protocol error for a conflicting request must not overwrite the
+      // reviewed result. Its own delivery may also need to wait for the relay.
+      this.pause(original)
+      key += '/conflict'
+    }
     const previous = this.entries.get(key)
     if (previous) this.remove(key, previous)
     // Rust permits 16 grants with 128 live request IDs each. Unreviewed
@@ -45,6 +55,7 @@ export class WalletConnectResponses {
     const entry: ResponseEntry = {
       ...options,
       retry_ms: 1000,
+      paused: false,
       published: false,
     }
     this.entries.set(key, entry)
@@ -64,11 +75,20 @@ export class WalletConnectResponses {
       return false
     }
     if (entry.fingerprint && entry.fingerprint !== fingerprint) {
-      this.remove(key, entry)
-      throw new Error('The dApp reused a request ID with different details.')
+      this.pause(entry)
+      throw new ChangedRequest()
     }
+    const conflict_key = `${key}/conflict`
+    const conflict = this.entries.get(conflict_key)
+    if (conflict) this.remove(conflict_key, conflict)
+    entry.paused = false
     await this.attempt(key, entry)
     return true
+  }
+
+  private pause(entry: ResponseEntry) {
+    entry.paused = true
+    clearTimeout(entry.retry_timer)
   }
 
   private remove(key: string, entry: ResponseEntry) {
@@ -80,14 +100,16 @@ export class WalletConnectResponses {
 
   private async attempt(key: string, entry: ResponseEntry) {
     if (entry.flight) return entry.flight
-    const active = () =>
+    const current = () =>
       this.entries.get(key) === entry &&
       entry.active() &&
       entry.expires_at * 1000 > Date.now()
-    if (!active()) {
+    const active = () => current() && !entry.paused
+    if (!current()) {
       this.remove(key, entry)
       return
     }
+    if (entry.paused) return
     clearTimeout(entry.retry_timer)
     entry.published = false
     const cancelled = new Promise<void>(resolve => {
@@ -97,18 +119,20 @@ export class WalletConnectResponses {
       .then(() => {
         entry.published = true
       })
-      .catch(() => {
-        if (active()) entry.delayed()
+      .catch(error => {
+        if (!active()) return
+        if (error instanceof ChangedRequest) this.pause(entry)
+        entry.delayed(error instanceof ChangedRequest ? error : undefined)
       })
       .finally(() => {
         entry.flight = undefined
         entry.release = undefined
-        if (!active()) {
+        if (!current()) {
           this.remove(key, entry)
           return
         }
         const remaining = entry.expires_at * 1000 - Date.now()
-        if (!entry.published && remaining > entry.retry_ms) {
+        if (!entry.paused && !entry.published && remaining > entry.retry_ms) {
           entry.retry_timer = setTimeout(
             () => void this.attempt(key, entry),
             entry.retry_ms,
