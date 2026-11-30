@@ -43,6 +43,11 @@ pub(super) fn parse_transaction(
     if fields.keys().any(|field| !FIELDS.contains(&field.as_str())) {
         return Err("The transaction uses unsupported fields".into());
     }
+    if fields.contains_key("gasPrice")
+        && (fields.contains_key("maxFeePerGas") || fields.contains_key("maxPriorityFeePerGas"))
+    {
+        return Err("Use either gasPrice or EIP-1559 fee fields".into());
+    }
     if let Some(gas_limit) = fields.remove("gasLimit") {
         if fields.get("gas").is_some_and(|gas| gas != &gas_limit) {
             return Err("The transaction contains conflicting gas limits".into());
@@ -134,6 +139,23 @@ mod tests {
 
     use super::*;
     use crate::eth::config::EthereumConfig;
+
+    #[test]
+    fn mixed_fee_families_are_rejected_before_estimation() {
+        use serde_json::json;
+        let tx = |fees: Value| {
+            let mut body = json!({"from": Address::ZERO, "to": Address::ZERO});
+            body.as_object_mut()
+                .unwrap()
+                .extend(fees.as_object().unwrap().clone());
+            parse_transaction(&body, Address::ZERO, 1)
+        };
+        assert!(tx(json!({"gasPrice": "0x2"})).is_ok());
+        assert!(tx(json!({"maxFeePerGas":"0x2", "maxPriorityFeePerGas":"0x1"})).is_ok());
+        for field in ["maxFeePerGas", "maxPriorityFeePerGas"] {
+            assert!(tx(json!({"gasPrice":"0x2", field: "0x1"})).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn walletconnect_base_fee_uses_the_gas_price_oracle() {

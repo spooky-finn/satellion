@@ -132,6 +132,15 @@ impl TryFrom<TxRow> for TxRecord {
     type Error = String;
 
     fn try_from(row: TxRow) -> Result<Self, Self::Error> {
+        // SQLite's shared amount column is i64. New Ethereum rows also store
+        // their full uint256 in chain_data; older rows only have the column.
+        let amount = if row.chain == "ethereum" {
+            serde_json::from_str::<serde_json::Value>(&row.chain_data)
+                .ok()
+                .and_then(|data| data.get("amount_base_units")?.as_str().map(str::to_owned))
+        } else {
+            None
+        };
         Ok(Self {
             tx_hash: row.tx_hash,
             wallet_name: row.wallet_name,
@@ -145,7 +154,7 @@ impl TryFrom<TxRow> for TxRecord {
                 .map_err(|e| format!("unknown tx status '{}': {e}", row.status))?,
             from_address: row.from_address,
             to_address: row.to_address,
-            amount: row.amount.to_string(),
+            amount: amount.unwrap_or_else(|| row.amount.to_string()),
             fee: row.fee,
             block_height: row.block_height.map(|h| h.to_string()),
             chain_data: row.chain_data,
@@ -278,6 +287,8 @@ pub struct BtcChainData {
 /// transactions.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct EthChainData {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub amount_base_units: String,
     pub nonce: u64,
     pub token_address: String,
     pub token_symbol: String,
@@ -344,6 +355,46 @@ mod tests {
         assert_eq!(row.created_at, "1970-01-01T00:00:01+00:00");
         let parsed: BtcChainData = serde_json::from_str(&row.chain_data).unwrap();
         assert_eq!(parsed.vsize, Some(220));
+    }
+
+    #[test]
+    fn ethereum_history_reads_exact_large_amounts_and_legacy_amounts() {
+        let repo = TxRepository::new(make_pool());
+        for (hash, chain_data) in [
+            (
+                "exact",
+                serde_json::json!({"amount_base_units": "10000000000000000000"}),
+            ),
+            ("legacy", serde_json::json!({})),
+        ] {
+            repo.insert(NewTx {
+                wallet_name: "alice".into(),
+                chain: BlockChain::Ethereum,
+                account_index: 0,
+                tx_hash: hash.into(),
+                direction: TxDirection::Outgoing,
+                status: TxStatus::Pending,
+                from_address: None,
+                to_address: None,
+                amount: i64::MAX,
+                fee: None,
+                block_height: None,
+                chain_data,
+                created_at: 1,
+            })
+            .unwrap();
+        }
+        let rows = repo
+            .list(&TxQuery {
+                wallet_name: "alice".into(),
+                chain: BlockChain::Ethereum,
+                account_index: 0,
+                limit: None,
+            })
+            .unwrap();
+        let amount = |hash| &rows.iter().find(|row| row.tx_hash == hash).unwrap().amount;
+        assert_eq!(amount("exact"), "10000000000000000000");
+        assert_eq!(amount("legacy"), &i64::MAX.to_string());
     }
 
     #[test]

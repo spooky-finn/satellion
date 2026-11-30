@@ -64,6 +64,9 @@ struct Deposit {
     input_amount: U256,
     output_amount: U256,
     destination: U256,
+    exclusive_relayer: Address,
+    exclusivity_parameter: u32,
+    fill_deadline: u32,
     canonical_calldata: ReencodedCalldata,
 }
 
@@ -111,6 +114,9 @@ fn across_deposit(chain: u32, target: Address, input: &[u8]) -> Result<Option<De
             input_amount: call.inputAmount,
             output_amount: call.outputAmount,
             destination: call.destinationChainId,
+            exclusive_relayer: evm_address(call.exclusiveRelayer)?,
+            exclusivity_parameter: call.exclusivityParameter,
+            fill_deadline: call.fillDeadline,
             canonical_calldata: ReencodedCalldata::from_call(&call),
         }));
     }
@@ -125,6 +131,9 @@ fn across_deposit(chain: u32, target: Address, input: &[u8]) -> Result<Option<De
             input_amount: call.inputAmount,
             output_amount: call.outputAmount,
             destination: call.destinationChainId,
+            exclusive_relayer: call.exclusiveRelayer,
+            exclusivity_parameter: call.exclusivityParameter,
+            fill_deadline: call.fillDeadline,
             canonical_calldata: ReencodedCalldata::from_call(&call),
         }));
     }
@@ -142,6 +151,9 @@ fn across_deposit(chain: u32, target: Address, input: &[u8]) -> Result<Option<De
             input_amount: call.inputAmount,
             output_amount: call.outputAmount,
             destination: call.destinationChainId,
+            exclusive_relayer: evm_address(call.exclusiveRelayer)?,
+            exclusivity_parameter: call.exclusivityParameter,
+            fill_deadline: call.fillDeadline,
             canonical_calldata: ReencodedCalldata::from_call(&call),
         }));
     }
@@ -153,6 +165,7 @@ pub(super) struct ValidatedDeposit {
     destination: u32,
     origin: u32,
     value: U256,
+    verified_exclusivity: bool,
 }
 
 pub(super) fn validate_deposit(
@@ -193,11 +206,16 @@ pub(super) fn validate_deposit(
         destination,
         origin: chain,
         value,
+        // The four registered pools implement the same threshold. The Sepolia
+        // peripheries forward this parameter unchanged. For the separate mainnet
+        // periphery deployments only their ABI argument could be confirmed.
+        verified_exclusivity: target == across_contracts(chain).0
+            || matches!(chain, 11155111 | 84532),
     }))
 }
 
 impl ValidatedDeposit {
-    pub(super) async fn deadline_field(&self, target: Address) -> Option<(String, String)> {
+    pub(super) async fn deadline_field(&self, target: Address) -> (String, String) {
         let descriptor = if target == across_contracts(self.origin).0 {
             include_str!("descriptors/across-spoke-pool.json")
         } else {
@@ -210,9 +228,15 @@ impl ValidatedDeposit {
             &self.deposit.canonical_calldata,
         )
         .await
+        .unwrap_or_else(|| {
+            (
+                "Fill deadline (Unix timestamp)".into(),
+                self.deposit.fill_deadline.to_string(),
+            )
+        })
     }
 
-    pub(super) fn review_fields(&self) -> [(String, String); 4] {
+    pub(super) fn review_fields(&self) -> [(String, String); 6] {
         let deposit = &self.deposit;
         let destination = self.destination;
         let value = self.value;
@@ -244,6 +268,29 @@ impl ValidatedDeposit {
                     token_amount(destination, deposit.output_token, deposit.output_amount)
                 },
             ),
+            (
+                "Exclusive relayer".into(),
+                if deposit.exclusive_relayer.is_zero() {
+                    "None".into()
+                } else {
+                    deposit.exclusive_relayer.to_checksum(None)
+                },
+            ),
+            (
+                "Exclusivity".into(),
+                // _depositV3 on the registered Ethereum/Base SpokePools and their
+                // Sepolia deployments uses an inclusive one-year offset threshold.
+                match deposit.exclusivity_parameter {
+                    raw if !self.verified_exclusivity => {
+                        format!("{raw} (raw parameter, timing unverified)")
+                    }
+                    0 => "None (0)".into(),
+                    seconds @ 1..=31_536_000 => {
+                        format!("{seconds} seconds after the origin block timestamp")
+                    }
+                    timestamp => format!("Until Unix timestamp {timestamp}"),
+                },
+            ),
         ]
     }
 }
@@ -258,6 +305,99 @@ mod tests {
 
     use super::*;
     use crate::eth::walletconnect::{WalletConnectReview, transaction_review::review_transaction};
+
+    #[tokio::test]
+    async fn across_review_distinguishes_exclusive_relayer_and_preserves_unformatted_deadline() {
+        let depositor = address!("1000000000000000000000000000000000000000");
+        let relayer = address!("b200000000000000000000000000000000000000");
+        let origin = 1;
+        let pool = across_contracts(origin).0;
+        let mut call = depositV3Call {
+            depositor,
+            recipient: depositor,
+            inputToken: wrapped_eth(origin),
+            outputToken: wrapped_eth(8453),
+            inputAmount: U256::from(10),
+            outputAmount: U256::from(9),
+            destinationChainId: U256::from(8453),
+            exclusiveRelayer: Address::ZERO,
+            quoteTimestamp: 10,
+            fillDeadline: 1234567890,
+            exclusivityParameter: 0,
+            message: Bytes::new(),
+        };
+        let decode = |c: &depositV3Call| {
+            validate_deposit(origin, pool, &c.abi_encode(), U256::ZERO, depositor)
+                .unwrap()
+                .unwrap()
+        };
+        let open = decode(&call);
+        assert!(
+            open.review_fields()
+                .iter()
+                .any(|(label, value)| label == "Exclusive relayer" && value == "None")
+        );
+        call.exclusiveRelayer = relayer;
+        call.exclusivityParameter = 600;
+        let restricted = decode(&call);
+        assert!(
+            restricted
+                .review_fields()
+                .contains(&("Exclusive relayer".into(), relayer.to_checksum(None)))
+        );
+        assert!(
+            restricted
+                .review_fields()
+                .iter()
+                .any(|(label, value)| label.contains("Exclusivity") && value.contains("600"))
+        );
+        for (parameter, expected) in [
+            (
+                31_536_000,
+                "31536000 seconds after the origin block timestamp",
+            ),
+            (31_536_001, "Until Unix timestamp 31536001"),
+        ] {
+            call.exclusivityParameter = parameter;
+            assert!(
+                decode(&call)
+                    .review_fields()
+                    .contains(&("Exclusivity".into(), expected.into()))
+            );
+        }
+        let via_periphery = depositNativeCall {
+            spokePool: pool,
+            depositor,
+            recipient: depositor.into_word(),
+            inputToken: call.inputToken,
+            inputAmount: call.inputAmount,
+            outputToken: call.outputToken.into_word(),
+            outputAmount: call.outputAmount,
+            destinationChainId: call.destinationChainId,
+            exclusiveRelayer: relayer.into_word(),
+            quoteTimestamp: call.quoteTimestamp,
+            fillDeadline: call.fillDeadline,
+            exclusivityParameter: 600,
+            message: Bytes::new(),
+        };
+        let deposit = validate_deposit(
+            origin,
+            across_contracts(origin).1,
+            &via_periphery.abi_encode(),
+            U256::from(10),
+            depositor,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            deposit.review_fields().iter().any(
+                |(label, value)| label == "Exclusivity" && value.contains("600 (raw parameter")
+            )
+        );
+        let deadline = restricted.deadline_field(Address::ZERO).await;
+        assert!(deadline.0.contains("Fill deadline"));
+        assert!(deadline.1.contains("1234567890"));
+    }
 
     #[tokio::test]
     async fn walletconnect_reviews_actual_across_native_deposit_fields() {

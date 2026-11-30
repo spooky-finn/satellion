@@ -42,7 +42,7 @@ pub(super) async fn review_transaction(
     if let Some(deposit) = validate_deposit(chain, target, input, value, address)? {
         review.title = "Bridge via Across".into();
         review.fields.extend(deposit.review_fields());
-        review.fields.extend(deposit.deadline_field(target).await);
+        review.fields.push(deposit.deadline_field(target).await);
         return Ok(EffectReview::Decoded);
     }
     if relay_bridge::review_deposit(review, chain, target, input, value, address).await? {

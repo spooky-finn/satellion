@@ -1,9 +1,6 @@
 use alloy::{
     eips::{BlockId, BlockNumberOrTag},
-    primitives::{
-        Address, B256,
-        utils::{format_units, parse_units},
-    },
+    primitives::{Address, B256, utils::format_units},
     providers::Provider,
 };
 use alloy_provider::{DynProvider, ext::AnvilApi};
@@ -196,7 +193,7 @@ pub async fn execute_transfer(
     tx_repository: tauri::State<'_, TxRepository>,
 ) -> Result<String, String> {
     let mut builder = builder.try_lock().map_err(|e| e.to_string())?;
-    let (sender, details) = builder.review_pending()?;
+    let (meta, details) = builder.review_pending()?;
     let access = sk.lock().await.unexpired_session()?.access().clone();
     match native_approval::confirm(&app, "Send Ethereum transaction", &details, "Send", || {
         if access.is_cancelled() {
@@ -217,38 +214,35 @@ pub async fn execute_transfer(
         }
     }
     let (hash, (wallet_name, account)) =
-        submit_transfer(&mut builder, sender, &sk, &access).await?;
+        submit_transfer(&mut builder, meta.sender, &sk, &access).await?;
     let hash_str = hash.to_string();
 
-    if let Some(meta) = builder.take_pending_meta() {
-        let chain_data = EthChainData {
-            nonce: meta.nonce,
-            token_address: meta.payload.token.address.to_string(),
-            token_symbol: meta.payload.token.symbol.clone(),
-            token_decimals: meta.payload.token.decimals,
-            max_fee_per_gas: meta.metadata_max_fee_per_gas.to_string(),
-            max_priority_fee_per_gas: meta.metadata_max_priority_fee_per_gas.to_string(),
-            gas_limit: meta.metadata_estimated_gas.to_string(),
-        };
-        let fee_wei = meta.metadata_estimated_gas as u128 * meta.metadata_max_fee_per_gas;
-        let _ = tx_repository.insert(NewTx {
-            wallet_name,
-            chain: BlockChain::Ethereum,
-            account_index: account as i32,
-            tx_hash: hash_str.clone(),
-            direction: TxDirection::Outgoing,
-            status: TxStatus::Pending,
-            from_address: Some(meta.payload.sender.to_string()),
-            to_address: Some(meta.payload.recipient.to_string()),
-            amount: parse_units(&meta.payload.raw_amount, meta.payload.token.decimals)
-                .map(|u| u.get_absolute().try_into().unwrap_or(i64::MAX))
-                .unwrap_or(0),
-            fee: Some(fee_wei.min(i32::MAX as u128) as i32),
-            block_height: None,
-            chain_data: serde_json::to_value(chain_data).unwrap_or_default(),
-            created_at: utils::now() as i64,
-        });
-    }
+    let chain_data = EthChainData {
+        nonce: meta.nonce,
+        token_address: meta.token.address.to_string(),
+        token_symbol: meta.token.symbol.clone(),
+        token_decimals: meta.token.decimals,
+        amount_base_units: meta.amount.to_string(),
+        max_fee_per_gas: meta.max_fee_per_gas.to_string(),
+        max_priority_fee_per_gas: meta.max_priority_fee_per_gas.to_string(),
+        gas_limit: meta.gas_limit.to_string(),
+    };
+    let fee_wei = u128::from(meta.gas_limit).saturating_mul(meta.max_fee_per_gas);
+    let _ = tx_repository.insert(NewTx {
+        wallet_name,
+        chain: BlockChain::Ethereum,
+        account_index: account as i32,
+        tx_hash: hash_str.clone(),
+        direction: TxDirection::Outgoing,
+        status: TxStatus::Pending,
+        from_address: Some(meta.sender.to_string()),
+        to_address: Some(meta.recipient.to_string()),
+        amount: meta.amount.try_into().unwrap_or(i64::MAX),
+        fee: Some(fee_wei.min(i32::MAX as u128) as i32),
+        block_height: None,
+        chain_data: serde_json::to_value(chain_data).unwrap_or_default(),
+        created_at: utils::now() as i64,
+    });
 
     Ok(hash_str)
 }

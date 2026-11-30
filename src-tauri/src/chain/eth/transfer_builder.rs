@@ -8,18 +8,19 @@ use alloy::{
     consensus::{SignableTransaction, TxEnvelope},
     network::{TransactionBuilder, TxSignerSync},
     primitives::{
-        Address, FixedBytes, U256,
-        utils::{format_ether, format_units, parse_ether, parse_units},
+        Address, FixedBytes, TxKind, U256,
+        utils::{format_ether, format_units},
     },
     providers::Provider,
     rpc::types::TransactionRequest,
+    sol_types::SolCall,
 };
 use alloy_provider::{DynProvider, utils::Eip1559Estimation};
 use alloy_signer_local::PrivateKeySigner;
 
 use crate::eth::{
     constants::ETH,
-    erc20_retriver::new_contract_api,
+    erc20_retriver::{Erc20Contract::transferCall, new_contract_api},
     fee_estimator::{FeeEstimator, FeeMode},
     provider::broadcast_signed,
     token::Token,
@@ -106,6 +107,40 @@ pub struct TransferPayload {
     pub fee_mode: FeeMode,
 }
 
+impl TransferPayload {
+    fn amount(&self) -> Result<U256, TransferBuilderError> {
+        let invalid = || {
+            TransferBuilderError::AmountParse(format!(
+                "Enter a positive amount representable with {} decimal places",
+                self.token.decimals,
+            ))
+        };
+        let (whole, fraction) = self
+            .raw_amount
+            .split_once('.')
+            .unwrap_or((&self.raw_amount, ""));
+        if !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+        let fraction = fraction.trim_end_matches('0');
+        let scale = usize::from(self.token.decimals);
+        if fraction.len() > scale {
+            return Err(invalid());
+        }
+        let mut digits = whole.trim_start_matches('0').to_owned();
+        digits.push_str(fraction);
+        digits.extend(std::iter::repeat_n('0', scale - fraction.len()));
+        U256::from_str_radix(&digits, 10)
+            .ok()
+            .filter(|n| !n.is_zero())
+            .ok_or_else(invalid)
+    }
+}
+
 #[derive(Debug)]
 pub struct TransactionMetadata {
     pub estimated_gas: u64,
@@ -113,16 +148,16 @@ pub struct TransactionMetadata {
     pub fee_ceiling: U256,
 }
 
-/// Captured metadata for the transaction currently held in `pending_tx`. We
-/// stash this so [`TxBuilder::sign_and_send_tx`] can surface enough info to
-/// record a history entry without us having to dig back into the alloy
-/// `TransactionRequest`.
-#[derive(Debug, Clone)]
-pub struct PendingTxMeta {
-    pub payload: TransferPayload,
-    pub metadata_estimated_gas: u64,
-    pub metadata_max_fee_per_gas: u128,
-    pub metadata_max_priority_fee_per_gas: u128,
+/// Native approval and history use the same decoded transaction.
+#[derive(Debug)]
+pub(crate) struct PendingTxMeta {
+    pub sender: Address,
+    pub recipient: Address,
+    pub amount: U256,
+    pub token: Token,
+    pub gas_limit: u64,
+    pub max_fee_per_gas: u128,
+    pub max_priority_fee_per_gas: u128,
     pub nonce: u64,
 }
 
@@ -130,8 +165,7 @@ pub struct TxBuilder {
     provider: DynProvider,
     fee_estimator: FeeEstimator,
     transfer_builder_factory: TransferBuilderFactory,
-    pending_tx: Option<TransactionRequest>,
-    pending_meta: Option<PendingTxMeta>,
+    pending: Option<(TransactionRequest, Token)>,
 }
 
 impl TxBuilder {
@@ -139,8 +173,7 @@ impl TxBuilder {
         Self {
             fee_estimator: FeeEstimator::new(provider.clone()),
             provider,
-            pending_tx: None,
-            pending_meta: None,
+            pending: None,
             transfer_builder_factory: TransferBuilderFactory,
         }
     }
@@ -159,10 +192,13 @@ impl TxBuilder {
         &mut self,
         req: TransferPayload,
     ) -> Result<TransactionMetadata, TransferBuilderError> {
+        self.discard_pending();
+        let amount = req.amount()?;
         let nonce = self.get_tx_count(req.sender).await?;
         let ctx = TransferContext {
             provider: self.provider.clone(),
             nonce,
+            amount,
         };
         let transfer_builder = self
             .transfer_builder_factory
@@ -175,22 +211,8 @@ impl TxBuilder {
         transfer_builder
             .check_balance(&req, &ctx, metadata.estimated_gas, metadata.estimator)
             .await?;
-        self.pending_meta = Some(PendingTxMeta {
-            payload: req,
-            metadata_estimated_gas: metadata.estimated_gas,
-            metadata_max_fee_per_gas: metadata.estimator.max_fee_per_gas,
-            metadata_max_priority_fee_per_gas: metadata.estimator.max_priority_fee_per_gas,
-            nonce,
-        });
-        self.pending_tx = Some(transaction);
+        self.pending = Some((transaction, req.token));
         Ok(metadata)
-    }
-
-    /// Consume the metadata recorded by the last [`Self::create_transfer`]
-    /// call. Useful right after [`Self::sign_and_send_tx`] for writing a
-    /// history row.
-    pub fn take_pending_meta(&mut self) -> Option<PendingTxMeta> {
-        self.pending_meta.take()
     }
 
     pub async fn sign_and_send_tx(
@@ -202,35 +224,64 @@ impl TxBuilder {
         broadcast_signed(&self.provider, envelope).await
     }
 
-    pub(crate) fn review_pending(&self) -> Result<(Address, String), String> {
-        let tx = self.pending_tx.as_ref().ok_or("Transaction not prepared")?;
-        let meta = self
-            .pending_meta
-            .as_ref()
-            .ok_or("Transaction details are unavailable")?;
+    pub(crate) fn review_pending(&self) -> Result<(PendingTxMeta, String), String> {
+        let (tx, token) = self.pending.as_ref().ok_or("Transaction not prepared")?;
         let chain = tx.chain_id.ok_or("Transaction network is unavailable")?;
-        let fee = format_ether(
-            U256::from(tx.gas.unwrap_or_default())
-                * U256::from(tx.max_fee_per_gas.unwrap_or_default()),
-        );
-        let asset = if meta.payload.token.address == ETH.address {
-            "ETH".into()
-        } else {
-            format!("token at {}", meta.payload.token.address.to_checksum(None))
+        let sender = tx.from.ok_or("Transfer sender is unavailable")?;
+        let Some(TxKind::Call(target)) = tx.to else {
+            return Err("Transfer target is unavailable".into());
         };
-        Ok((
-            meta.payload.sender,
-            format!(
-                "Network chain ID: {chain}\nFrom: {}\nTo: {}\nSend: {} {asset}\nExecution fee cap: {fee} ETH",
-                meta.payload.sender.to_checksum(None),
-                meta.payload.recipient.to_checksum(None),
-                meta.payload.raw_amount,
-            ),
-        ))
+        let input = tx
+            .input
+            .input()
+            .map(|bytes| bytes.as_ref())
+            .unwrap_or_default();
+        let value = tx.value.unwrap_or_default();
+        let (recipient, amount, asset) = if token.address == ETH.address {
+            if !input.is_empty() {
+                return Err("Unexpected calldata for an ETH transfer".into());
+            }
+            (target, value, "ETH".into())
+        } else {
+            if target != token.address || !value.is_zero() {
+                return Err("Token transfer target or ETH value changed".into());
+            }
+            let call = transferCall::abi_decode_validate(input)
+                .map_err(|_| "Invalid token transfer calldata")?;
+            if call.abi_encode() != input {
+                return Err("Invalid token transfer calldata".into());
+            }
+            (
+                call._to,
+                call._value,
+                format!("token at {}", target.to_checksum(None)),
+            )
+        };
+        if amount.is_zero() {
+            return Err("Transfer amount must be positive".into());
+        }
+        let meta = PendingTxMeta {
+            sender,
+            recipient,
+            amount,
+            token: token.clone(),
+            gas_limit: tx.gas.ok_or("Missing gas limit")?,
+            max_fee_per_gas: tx.max_fee_per_gas.ok_or("Missing maximum fee")?,
+            max_priority_fee_per_gas: tx.max_priority_fee_per_gas.ok_or("Missing priority fee")?,
+            nonce: tx.nonce.ok_or("Missing transfer nonce")?,
+        };
+        let fee = format_ether(U256::from(meta.gas_limit) * U256::from(meta.max_fee_per_gas));
+        let display_amount = token.get_balance(amount).normalized().to_plain_string();
+        let details = format!(
+            "Network chain ID: {chain}\nFrom: {}\nTo: {}\nSend: {display_amount} {asset}\nExecution fee cap: {fee} ETH",
+            sender.to_checksum(None),
+            recipient.to_checksum(None),
+        );
+        Ok((meta, details))
     }
 
     pub(crate) async fn pending_nonce(&self, sender: Address) -> Result<u64, String> {
-        if self.pending_tx.is_none() {
+        if self.pending.is_none() {
             return Err("Transaction not prepared".into());
         }
         self.get_tx_count(sender).await.map_err(|e| e.to_string())
@@ -241,7 +292,7 @@ impl TxBuilder {
         signer: &PrivateKeySigner,
         nonce: u64,
     ) -> Result<TxEnvelope, String> {
-        let tx = self.pending_tx.take().ok_or("Transaction not prepared")?;
+        let (tx, _) = self.pending.take().ok_or("Transaction not prepared")?;
         // Check if the transaction is complete and return an error if not
         let is_complete = tx.complete_1559();
         if let Err(err) = is_complete {
@@ -268,8 +319,7 @@ impl TxBuilder {
     }
 
     pub fn discard_pending(&mut self) {
-        self.pending_tx = None;
-        self.pending_meta = None;
+        self.pending = None;
     }
 
     async fn calc_gas(
@@ -313,6 +363,7 @@ pub struct Build {
 
 #[derive(Debug, Clone)]
 pub struct TransferContext {
+    pub amount: U256,
     pub provider: DynProvider,
     pub nonce: u64,
 }
@@ -406,12 +457,10 @@ impl TransferBuilder for EtherTransferBuilder {
         req: &TransferPayload,
         ctx: &TransferContext,
     ) -> Result<TransactionRequest, TransferBuilderError> {
-        let value = parse_ether(&req.raw_amount)
-            .map_err(|e| TransferBuilderError::AmountParse(e.to_string()))?;
         let tx = TransactionRequest::default()
             .with_from(req.sender)
             .with_to(req.recipient)
-            .with_value(value)
+            .with_value(ctx.amount)
             .with_chain_id(ETH_CHAIN_ID)
             .with_nonce(ctx.nonce);
         Ok(tx)
@@ -443,10 +492,8 @@ impl BalanceChecker for EtherTransferBuilder {
             .get_balance(req.sender)
             .await
             .map_err(|e| TransferBuilderError::NodeQuery(e.to_string()))?;
-        let tx_value = parse_ether(&req.raw_amount)
-            .map_err(|e| TransferBuilderError::AmountParse(e.to_string()))?;
         let fee_ceiling = U256::from(estimated_gas) * U256::from(estimator.max_fee_per_gas);
-        let total_required = tx_value.saturating_add(fee_ceiling);
+        let total_required = ctx.amount.saturating_add(fee_ceiling);
 
         if balance < total_required {
             let possible_send_amount = balance.saturating_sub(fee_ceiling);
@@ -469,11 +516,8 @@ impl TransferBuilder for TokenTransferBuilder {
         req: &TransferPayload,
         ctx: &TransferContext,
     ) -> Result<TransactionRequest, TransferBuilderError> {
-        let value = parse_units(&req.raw_amount, req.token.decimals)
-            .map_err(|e| TransferBuilderError::AmountParse(e.to_string()))?
-            .get_absolute();
         let contract = new_contract_api(ctx.provider.clone(), req.token.address);
-        let transfer_call = contract.transfer(req.recipient, value);
+        let transfer_call = contract.transfer(req.recipient, ctx.amount);
         let tx = transfer_call
             .into_transaction_request()
             .with_from(req.sender)
@@ -502,10 +546,7 @@ impl BalanceChecker for TokenTransferBuilder {
             .call()
             .await
             .map_err(|e| TransferBuilderError::NodeQuery(e.to_string()))?;
-        let transfer_amount = parse_units(&req.raw_amount, req.token.decimals)
-            .map_err(|e| TransferBuilderError::AmountParse(e.to_string()))?
-            .get_absolute();
-        if token_balance < transfer_amount {
+        if token_balance < ctx.amount {
             return Err(TransferBuilderError::InsufficientTokens);
         }
         let eth_balance = ctx
@@ -529,7 +570,11 @@ impl BalanceChecker for TokenTransferBuilder {
 
 #[cfg(test)]
 mod tests {
-    use alloy::signers::k256::ecdsa::SigningKey;
+    use alloy::{
+        primitives::utils::{parse_ether, parse_units},
+        providers::ProviderBuilder,
+        signers::k256::ecdsa::SigningKey,
+    };
     use alloy_provider::{PendingTransactionConfig, ext::AnvilApi};
     use alloy_signer_local::LocalSigner;
 
@@ -537,16 +582,7 @@ mod tests {
     use crate::eth::{
         config::EthereumConfig,
         constants::{ETH, USDT},
-        new_provider_anvil,
     };
-
-    fn get_config() -> EthereumConfig {
-        EthereumConfig {
-            rpc_url: "".to_string(),
-            anvil: true,
-            ..Default::default()
-        }
-    }
 
     fn get_estimator() -> Eip1559Estimation {
         Eip1559Estimation {
@@ -565,6 +601,98 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn inexact_or_nonpositive_amount_fails_before_rpc() {
+        use alloy::providers::RootProvider;
+        let provider = RootProvider::<alloy::network::Ethereum>::new_http(
+            "http://127.0.0.1:1".parse().unwrap(),
+        )
+        .erased();
+        let mut builder = TxBuilder::new(provider);
+        for (token, raw) in [
+            (&*ETH, "-1"),
+            (&*ETH, "0"),
+            (&*ETH, "0.0000000000000000001"),
+            (&*USDT, "1.2345678"),
+            (&*USDT, "-1.2"),
+        ] {
+            let result = builder
+                .create_transfer(TransferPayload {
+                    token: token.clone(),
+                    raw_amount: raw.into(),
+                    sender: Address::ZERO,
+                    recipient: Address::ZERO,
+                    fee_mode: FeeMode::Standard,
+                })
+                .await;
+            assert!(
+                matches!(result, Err(TransferBuilderError::AmountParse(_))),
+                "{raw}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_review_uses_amount_and_recipient_from_signed_token_calldata() {
+        use crate::eth::erc20_retriver::Erc20Contract::transferCall;
+        use alloy::{
+            consensus::Transaction, primitives::Bytes, providers::RootProvider,
+            rpc::types::TransactionInput, sol_types::SolCall,
+        };
+        let anvil = alloy_node_bindings::Anvil::new()
+            .path(EthereumConfig::default().anvil_bin())
+            .chain_id(1)
+            .spawn();
+        let provider =
+            RootProvider::<alloy::network::Ethereum>::new_http(anvil.endpoint_url()).erased();
+        let signer = PrivateKeySigner::random();
+        let sender = signer.address();
+        let recipient = Address::repeat_byte(0xab);
+        provider
+            .anvil_set_balance(sender, U256::from(10).pow(U256::from(18)))
+            .await
+            .unwrap();
+        // Return an ample token balance to the builder's balanceOf call.
+        provider
+            .anvil_set_code(
+                USDT.address,
+                Bytes::from_static(&[
+                    0x63, 0xff, 0xff, 0xff, 0xff, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3,
+                ]),
+            )
+            .await
+            .unwrap();
+        provider.anvil_mine(Some(1), None).await.unwrap();
+        let mut builder = TxBuilder::new(provider);
+        builder
+            .create_transfer(TransferPayload {
+                token: USDT.clone(),
+                raw_amount: "1.234567".into(),
+                sender,
+                recipient,
+                fee_mode: FeeMode::Standard,
+            })
+            .await
+            .unwrap();
+        let (_, original) = builder.review_pending().unwrap();
+        assert!(original.contains("1.234567"));
+        assert!(original.contains(&recipient.to_checksum(None)));
+        let different = transferCall {
+            _to: Address::repeat_byte(0xcd),
+            _value: U256::from(7654321),
+        };
+        builder.pending.as_mut().unwrap().0.input =
+            TransactionInput::new(different.abi_encode().into());
+        let (_, details) = builder.review_pending().unwrap();
+        let signed = builder.sign_pending_tx(&signer, 0).unwrap();
+        let call = transferCall::abi_decode_validate(signed.input()).unwrap();
+        assert_eq!(call._to, different._to);
+        assert_eq!(call._value, U256::from(7654321));
+        assert!(details.contains(&call._to.to_checksum(None)));
+        assert!(details.contains("7.654321"));
+        assert!(!details.contains("1.234567"));
+    }
+
     struct TestContext {
         provider: DynProvider,
         ctx: TransferContext,
@@ -575,10 +703,21 @@ mod tests {
     }
 
     async fn test_context(alice_balance: &str) -> TestContext {
-        let provider = new_provider_anvil(get_config());
+        let config = EthereumConfig::default();
+        let fork_url =
+            std::env::var("SATELLION_TEST_ETH_RPC_URL").unwrap_or(config.rpc_url.clone());
+        let provider = ProviderBuilder::new()
+            .connect_anvil_with_config(|anvil| {
+                anvil
+                    .fork(fork_url)
+                    .path(config.anvil_bin())
+                    .timeout(30_000)
+            })
+            .erased();
         let ctx = TransferContext {
             provider: provider.clone(),
             nonce: 0,
+            amount: U256::ZERO,
         };
         let alice = LocalSigner::random();
         let bob = LocalSigner::random();
@@ -710,6 +849,10 @@ mod tests {
             recipient: bob.address(),
             fee_mode: FeeMode::Standard,
         };
+        let ctx = TransferContext {
+            amount: req.amount().unwrap(),
+            ..ctx
+        };
         let result = TokenTransferBuilder
             .check_balance(&req, &ctx, ESTIMATED_GAS, get_estimator())
             .await;
@@ -753,6 +896,10 @@ mod tests {
             recipient: bob.address(),
             fee_mode: FeeMode::Standard,
         };
+        let ctx = TransferContext {
+            amount: req.amount().unwrap(),
+            ..ctx
+        };
         let result = token_builder
             .check_balance(&req, &ctx, ESTIMATED_GAS, get_estimator())
             .await;
@@ -789,6 +936,10 @@ mod tests {
             sender: alice.address(),
             recipient: bob.address(),
             fee_mode: FeeMode::Standard,
+        };
+        let ctx = TransferContext {
+            amount: req.amount().unwrap(),
+            ..ctx
         };
         let result = EtherTransferBuilder
             .check_balance(&req, &ctx, ESTIMATED_GAS, get_estimator())
