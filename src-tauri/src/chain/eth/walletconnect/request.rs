@@ -130,7 +130,7 @@ async fn prepare_action(
         ("eth_sendTransaction", [transaction]) => {
             let tx = transactions::parse_transaction(transaction, address, request.chain)?;
             let provider = checked_http_provider(url, request.chain).await?;
-            transaction_review::review_transaction(
+            let effect_review = transaction_review::review_transaction(
                 &provider,
                 &tx,
                 &mut review,
@@ -139,11 +139,10 @@ async fn prepare_action(
             )
             .await?;
             let (tx, fee) = transactions::estimate_transaction(&provider, tx).await?;
-            let needs_effect_review = review.warning.is_some();
             let base = matches!(request.chain, 8453 | 84532);
             let (simulation, l1_fee) = tokio::join!(
                 async {
-                    if needs_effect_review {
+                    if effect_review == transaction_review::EffectReview::Simulate {
                         effects::review_simulated_effects(
                             &provider,
                             &tx,

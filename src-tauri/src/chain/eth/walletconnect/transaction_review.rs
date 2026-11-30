@@ -19,13 +19,20 @@ sol! {
     function transfer(address recipient, uint256 value);
 }
 
+/// Whether approval needs a simulation of the finalized transaction.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum EffectReview {
+    Decoded,
+    Simulate,
+}
+
 pub(super) async fn review_transaction(
     provider: &DynProvider,
     tx: &TransactionRequest,
     review: &mut WalletConnectReview,
     chain: u32,
     address: Address,
-) -> Result<(), String> {
+) -> Result<EffectReview, String> {
     let Some(TxKind::Call(target)) = tx.to else {
         return Err("The transaction requires a recipient".into());
     };
@@ -36,21 +43,22 @@ pub(super) async fn review_transaction(
         review.title = "Bridge via Across".into();
         review.fields.extend(deposit.review_fields());
         review.fields.extend(deposit.deadline_field(target).await);
-        return Ok(());
+        return Ok(EffectReview::Decoded);
     }
     if relay_bridge::review_deposit(review, chain, target, input, value, address).await? {
-        return Ok(());
+        return Ok(EffectReview::Simulate);
     }
     if token_info(chain, target).is_some()
         && review_known_token_call(review, chain, target, input, value)?
     {
-        return Ok(());
+        return Ok(EffectReview::Decoded);
     }
 
     let code = provider
         .get_code_at(target)
+        .pending()
         .await
-        .map_err(|_| "Could not check the transaction recipient")?;
+        .map_err(|_| "Could not check recipient code in pending network state")?;
     if code.is_empty() {
         if !input.is_empty() {
             return Err(
@@ -58,11 +66,11 @@ pub(super) async fn review_transaction(
             );
         }
         review.title = "Send ETH".into();
-        return Ok(());
+        return Ok(EffectReview::Decoded);
     }
 
     review_unrecognized_call(review, input);
-    Ok(())
+    Ok(EffectReview::Simulate)
 }
 
 fn decode_canonical<C: SolCall>(input: &[u8]) -> Option<C> {
@@ -151,6 +159,56 @@ mod tests {
 
     use super::*;
     use crate::eth::config::EthereumConfig;
+
+    #[tokio::test]
+    async fn pending_deployment_receives_contract_review() {
+        let anvil = Anvil::new()
+            .path(EthereumConfig::default().anvil_bin())
+            .spawn();
+        let provider =
+            RootProvider::<alloy::network::Ethereum>::new_http(anvil.endpoint_url()).erased();
+        let sender = provider.get_accounts().await.unwrap()[0];
+        provider.anvil_set_auto_mine(false).await.unwrap();
+        // The fixture deploys a contract with one STOP instruction.
+        let _deployment = provider
+            .send_transaction(
+                TransactionRequest::default()
+                    .from(sender)
+                    .gas_limit(100_000)
+                    .input(TransactionInput::new(Bytes::from_static(&[
+                        0x60, 1, 0x60, 0, 0xf3,
+                    ]))),
+            )
+            .await
+            .unwrap();
+        let target = sender.create(0);
+        assert!(
+            provider
+                .get_code_at(target)
+                .latest()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !provider
+                .get_code_at(target)
+                .pending()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let tx = TransactionRequest::default()
+            .to(target)
+            .input(TransactionInput::new(Bytes::new()));
+        let mut review = WalletConnectReview::default();
+        let policy = review_transaction(&provider, &tx, &mut review, 1, sender)
+            .await
+            .unwrap();
+        review.warning = None;
+        assert_eq!(policy, EffectReview::Simulate);
+        assert_eq!(review.title, "Review unrecognized contract call");
+    }
 
     #[tokio::test]
     async fn walletconnect_reviews_relay_quote_deposits() {

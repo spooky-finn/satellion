@@ -5,6 +5,7 @@ use alloy::{
         Log, TransactionRequest,
         simulate::{SimBlock, SimulatePayload},
     },
+    transports::TransportError,
 };
 use alloy_provider::DynProvider;
 
@@ -24,33 +25,75 @@ pub(super) async fn review_simulated_effects(
         .extend(SimBlock::default().call(tx.clone()))
         .with_trace_transfers()
         .with_validation();
-    let result = match provider.simulate(&payload).pending().await {
-        Ok(blocks) => Some(blocks),
-        Err(_) => {
-            let from = tx.from.ok_or("Transaction sender is missing")?;
-            let latest_nonce = provider.get_transaction_count(from).latest().await.ok();
-            if latest_nonce.is_some() && latest_nonce == tx.nonce {
-                provider.simulate(&payload).latest().await.ok()
-            } else {
-                None
-            }
+    let pending = provider.simulate(&payload).pending().await;
+    let result = if pending.as_ref().is_err_and(pending_unsupported) {
+        let from = tx.from.ok_or("Transaction sender is missing")?;
+        let latest_nonce = provider.get_transaction_count(from).latest().await.ok();
+        if latest_nonce.is_none() || latest_nonce != tx.nonce {
+            unavailable(
+                review,
+                "Pending simulation unsupported; latest nonce differs or is unavailable",
+            );
+            return Ok(());
         }
-    };
-    if let Some(blocks) = result
-        && let [block] = blocks.as_slice()
-        && let [call] = block.calls.as_slice()
-    {
-        if !call.status {
-            return Err("The finalized transaction failed RPC simulation".into());
-        }
-        append_events(&call.logs, chain, review);
-    } else {
         review.fields.push((
-            "Simulation".into(),
-            "Effect simulation unavailable from the configured RPC".into(),
+            "Simulation state".into(),
+            "Latest confirmed block; pending state was unavailable".into(),
         ));
+        provider.simulate(&payload).latest().await
+    } else {
+        pending
+    };
+    match result {
+        Ok(blocks) => {
+            let [block] = blocks.as_slice() else {
+                return Err("RPC returned an incomplete transaction simulation".into());
+            };
+            let [call] = block.calls.as_slice() else {
+                return Err("RPC returned an incomplete transaction simulation".into());
+            };
+            if !call.status || call.error.is_some() {
+                return Err("The finalized transaction failed RPC simulation".into());
+            }
+            append_events(&call.logs, chain, review);
+            Ok(())
+        }
+        Err(error)
+            if error.is_transport_error()
+                || error.is_unsupported_feature()
+                || error
+                    .as_error_resp()
+                    .is_some_and(|e| matches!(e.code, -32601 | -32004 | 429)) =>
+        {
+            unavailable(
+                review,
+                "Effect simulation unavailable from the configured RPC",
+            );
+            Ok(())
+        }
+        Err(_) => Err("The RPC rejected the finalized transaction simulation".into()),
     }
-    Ok(())
+}
+
+fn pending_unsupported(error: &TransportError) -> bool {
+    error.as_error_resp().is_some_and(|e| {
+        // Only retry an explicit block-tag capability error. Generic -32000 /
+        // -32602 errors may instead describe a rejection of the transaction.
+        matches!(e.code, -32602 | -32000 | -32603)
+            && matches!(
+                e.message.to_ascii_lowercase().trim(),
+                "pending block is not supported"
+                    | "pending block not supported"
+                    | "pending block tag is not supported"
+                    | "pending block tag not supported"
+                    | "pending is not supported"
+                    | "pending block not found"
+            )
+    })
+}
+
+fn unavailable(review: &mut WalletConnectReview, detail: &str) {
+    review.fields.push(("Simulation".into(), detail.into()));
 }
 
 fn append_events(logs: &[Log], chain: u32, review: &mut WalletConnectReview) {
@@ -132,6 +175,90 @@ mod tests {
     use alloy::primitives::LogData;
 
     use super::*;
+
+    #[tokio::test]
+    async fn simulation_rejection_cannot_degrade_to_unavailable() {
+        use alloy::{providers::ProviderBuilder, transports::mock::Asserter};
+        let replies = Asserter::new();
+        replies.push_failure_msg("insufficient funds for gas * price + value");
+        let provider = ProviderBuilder::default()
+            .connect_mocked_client(replies)
+            .erased();
+        let tx = TransactionRequest {
+            from: Some(Address::ZERO),
+            nonce: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            review_simulated_effects(&provider, &tx, 1, &mut WalletConnectReview::default())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn simulation_distinguishes_capability_errors_fallback_and_reverts() {
+        use alloy::{
+            providers::ProviderBuilder,
+            rpc::types::{
+                Block,
+                simulate::{SimCallResult, SimulatedBlock},
+            },
+            transports::mock::Asserter,
+        };
+        let tx = TransactionRequest {
+            from: Some(Address::ZERO),
+            nonce: Some(0),
+            ..Default::default()
+        };
+        for (unsupported, pending_block, status) in [
+            (true, false, true),
+            (false, true, true),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let replies = Asserter::new();
+            if unsupported {
+                replies.push_failure(
+                    serde_json::from_value(
+                        serde_json::json!({"code":-32601, "message":"method not found"}),
+                    )
+                    .unwrap(),
+                );
+            } else {
+                if pending_block {
+                    replies.push_failure_msg("pending block is not supported");
+                    replies.push_success(&"0x0");
+                }
+                let block: SimulatedBlock<Block> = SimulatedBlock {
+                    inner: Block::default(),
+                    calls: vec![SimCallResult {
+                        status,
+                        ..Default::default()
+                    }],
+                };
+                replies.push_success(&[block]);
+            }
+            let provider = ProviderBuilder::default()
+                .connect_mocked_client(replies.clone())
+                .erased();
+            let mut review = WalletConnectReview::default();
+            let res = review_simulated_effects(&provider, &tx, 1, &mut review).await;
+            assert_eq!(res.is_ok(), unsupported || status, "{res:?}");
+            assert_eq!(
+                review
+                    .fields
+                    .iter()
+                    .any(|(_, v)| v.contains("unavailable from")),
+                unsupported
+            );
+            assert_eq!(
+                review.fields.iter().any(|(k, _)| k == "Simulation state"),
+                pending_block
+            );
+            assert!(replies.read_q().is_empty());
+        }
+    }
 
     #[test]
     fn walletconnect_simulation_reports_operator_permission_events() {
