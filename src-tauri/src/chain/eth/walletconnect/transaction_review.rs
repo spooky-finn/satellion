@@ -11,6 +11,7 @@ use super::{
     WalletConnectReview,
     across::validate_deposit,
     assets::{token_amount, token_info},
+    relay_bridge,
 };
 
 sol! {
@@ -34,6 +35,10 @@ pub(super) async fn review_transaction(
     if let Some(deposit) = validate_deposit(chain, target, input, value, address)? {
         review.title = "Bridge via Across".into();
         review.fields.extend(deposit.review_fields());
+        review.fields.extend(deposit.deadline_field(target).await);
+        return Ok(());
+    }
+    if relay_bridge::review_deposit(review, chain, target, input, value, address).await? {
         return Ok(());
     }
     if token_info(chain, target).is_some()
@@ -146,6 +151,61 @@ mod tests {
 
     use super::*;
     use crate::eth::config::EthereumConfig;
+
+    #[tokio::test]
+    async fn walletconnect_reviews_relay_quote_deposits() {
+        let sender = address!("03508bb71268bba25ecacc8f620e01866650532c");
+        let depository = address!("4cd00e387622c35bddb9b4c962c136462338bc31");
+        let provider = RootProvider::<alloy::network::Ethereum>::new_http(
+            "http://127.0.0.1:1".parse().unwrap(),
+        )
+        .erased();
+
+        // Steps returned by Relay for Ethereum ETH and Base USDC bridge quotes.
+        let native = alloy::primitives::hex!(
+            "49290c1c00000000000000000000000003508bb71268bba25ecacc8f620e01866650532ca99ad1bd3306fde8bdf91cd77b0b89041fb977e45ea7e45311e3b4c1f0fe1702"
+        );
+        let token = alloy::primitives::hex!(
+            "e801795200000000000000000000000003508bb71268bba25ecacc8f620e01866650532c000000000000000000000000833589fcd6edb6e08f4c7c32d4f71b54bda029130000000000000000000000000000000000000000000000000000000000989680262698673137480699cee38480798d130db861fcbcf53f2927f5427059fe6430"
+        );
+        for (chain, calldata, value, amount, order) in [
+            (
+                1,
+                &native[..],
+                U256::from(10_000_000_000_000_000u64),
+                "0.010000000000000000 ETH",
+                "0xa99ad1bd3306fde8bdf91cd77b0b89041fb977e45ea7e45311e3b4c1f0fe1702",
+            ),
+            (
+                8453,
+                &token[..],
+                U256::ZERO,
+                "10.000000 USDC (0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913)",
+                "0x262698673137480699cee38480798d130db861fcbcf53f2927f5427059fe6430",
+            ),
+        ] {
+            let tx = TransactionRequest::default()
+                .to(depository)
+                .value(value)
+                .input(TransactionInput::new(Bytes::copy_from_slice(calldata)));
+            let mut review = WalletConnectReview::default();
+            review_transaction(&provider, &tx, &mut review, chain, sender)
+                .await
+                .unwrap();
+            assert_eq!(review.title, "Deposit into Relay");
+            assert!(
+                review
+                    .fields
+                    .contains(&("Deposit amount".into(), amount.into()))
+            );
+            assert!(
+                review
+                    .fields
+                    .contains(&("Relay order ID".into(), order.into()))
+            );
+            assert!(review.warning.as_deref().unwrap().contains("destination"));
+        }
+    }
 
     #[tokio::test]
     async fn walletconnect_reviews_unknown_approval_without_assuming_token_standard() {

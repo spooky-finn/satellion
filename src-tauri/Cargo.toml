@@ -43,6 +43,7 @@ alloy = "1.8.3"
 alloy-dyn-abi = { version = "1.5.7", features = ["eip712"] }
 alloy-provider = { version = "1.8.3", features = ["anvil-node"] }
 alloy-signer-local = { version = "1.8.3", features = ["mnemonic"] }
+clear-signing = { version = "=0.1.0", default-features = false }
 # Bitcoin
 bitcoin = "0.32.8"
 bip39 = "2.2.2"

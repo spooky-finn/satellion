@@ -6,6 +6,7 @@ use alloy::{
 
 use super::{
     assets::{token_amount, wrapped_eth},
+    clear_review::{self, ReencodedCalldata},
     settings::network_name,
 };
 
@@ -63,6 +64,7 @@ struct Deposit {
     input_amount: U256,
     output_amount: U256,
     destination: U256,
+    canonical_calldata: ReencodedCalldata,
 }
 
 fn evm_address(word: B256) -> Result<Address, String> {
@@ -109,6 +111,7 @@ fn across_deposit(chain: u32, target: Address, input: &[u8]) -> Result<Option<De
             input_amount: call.inputAmount,
             output_amount: call.outputAmount,
             destination: call.destinationChainId,
+            canonical_calldata: ReencodedCalldata::from_call(&call),
         }));
     }
     if target == pool && input.starts_with(&depositV3Call::SELECTOR) {
@@ -122,6 +125,7 @@ fn across_deposit(chain: u32, target: Address, input: &[u8]) -> Result<Option<De
             input_amount: call.inputAmount,
             output_amount: call.outputAmount,
             destination: call.destinationChainId,
+            canonical_calldata: ReencodedCalldata::from_call(&call),
         }));
     }
     if target == periphery && input.starts_with(&depositNativeCall::SELECTOR) {
@@ -138,6 +142,7 @@ fn across_deposit(chain: u32, target: Address, input: &[u8]) -> Result<Option<De
             input_amount: call.inputAmount,
             output_amount: call.outputAmount,
             destination: call.destinationChainId,
+            canonical_calldata: ReencodedCalldata::from_call(&call),
         }));
     }
     Ok(None)
@@ -192,6 +197,21 @@ pub(super) fn validate_deposit(
 }
 
 impl ValidatedDeposit {
+    pub(super) async fn deadline_field(&self, target: Address) -> Option<(String, String)> {
+        let descriptor = if target == across_contracts(self.origin).0 {
+            include_str!("descriptors/across-spoke-pool.json")
+        } else {
+            include_str!("descriptors/across-periphery.json")
+        };
+        clear_review::field(
+            descriptor,
+            self.origin,
+            target,
+            &self.deposit.canonical_calldata,
+        )
+        .await
+    }
+
     pub(super) fn review_fields(&self) -> [(String, String); 4] {
         let deposit = &self.deposit;
         let destination = self.destination;
@@ -287,6 +307,11 @@ mod tests {
             review
                 .fields
                 .contains(&("Destination".into(), "Base Sepolia (84532)".into()))
+        );
+        assert!(
+            review.fields.iter().any(
+                |(label, value)| label == "Fill deadline (UTC)" && value.contains("1970-01-01")
+            )
         );
         assert!(
             review

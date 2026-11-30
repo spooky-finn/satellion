@@ -1,0 +1,43 @@
+{
+  "context": {
+    "contract": {
+      "deployments": [
+        {
+          "chainId": 1,
+          "address": "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+        },
+        {
+          "chainId": 8453,
+          "address": "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+        }
+      ]
+    }
+  },
+  "metadata": {
+    "owner": "Relay"
+  },
+  "display": {
+    "formats": {
+      "depositNative(address depositor,bytes32 id)": {
+        "intent": "Deposit into Relay",
+        "fields": [
+          {
+            "path": "id",
+            "label": "Relay order ID",
+            "format": "raw"
+          }
+        ]
+      },
+      "depositErc20(address depositor,address token,uint256 amount,bytes32 id)": {
+        "intent": "Deposit into Relay",
+        "fields": [
+          {
+            "path": "id",
+            "label": "Relay order ID",
+            "format": "raw"
+          }
+        ]
+      }
+    }
+  }
+}
