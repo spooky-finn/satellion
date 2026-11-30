@@ -389,6 +389,8 @@ fn request_verification_requires_matching_sdk_origins_and_normalizes_default_por
 #[tokio::test]
 async fn approves_exact_contract_call_once_on_anvil() {
     use diesel::connection::SimpleConnection;
+    // Expiry has its own tests. This workflow can span a suspended desktop.
+    const SESSION_LIFETIME: u32 = 24 * 60 * 60;
     let path = std::env::temp_dir().join(format!(
         "satellion-recovery-{}.sqlite",
         rand::random::<u128>()
@@ -417,7 +419,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
         None,
     )
     .unwrap();
-    let mut session = Session::new(wallet, Duration::from_secs(120));
+    let mut session = Session::new(wallet, Duration::from_secs(SESSION_LIFETIME.into()));
     let address = active_address(&session).unwrap();
 
     provider
@@ -461,10 +463,17 @@ async fn approves_exact_contract_call_once_on_anvil() {
         "params_json": json!([{
             "from": address, "to": TOKEN, "data": Bytes::from(calldata),
         }]).to_string(),
-        "expires_at": now() + 120,
+        "expires_at": now() + SESSION_LIFETIME,
     }))
     .unwrap();
-    let session_grant = || grant(&topic, address, &["eth_sendTransaction", "personal_sign"]);
+    let session_grant = || {
+        grant_with_expiry(
+            &topic,
+            address,
+            &["eth_sendTransaction", "personal_sign"],
+            now() + SESSION_LIFETIME,
+        )
+    };
     session_grant()
         .validate(&WalletConnectConfig::from(&config))
         .unwrap();
@@ -583,7 +592,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
             "params_json": json!([{
                 "from": address, "to": router, "data": data, "value": "0x7",
             }]).to_string(),
-            "expires_at": now() + 120,
+            "expires_at": now() + SESSION_LIFETIME,
         }))
         .unwrap()
     };
@@ -641,7 +650,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
     .await
     .unwrap();
     let WalletConnectOutcome::Submitted { hash } = outcome else {
-        panic!("expected submitted contract call");
+        panic!("expected submitted contract call, got {outcome:?}");
     };
     provider.anvil_mine(Some(1), None).await.unwrap();
     assert!(
@@ -788,7 +797,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
             "chain": 1,
             "method": "personal_sign",
             "params_json": json!([message_bytes, address]).to_string(),
-            "expires_at": now() + 120,
+            "expires_at": now() + SESSION_LIFETIME,
         }))
         .unwrap()
     };
@@ -827,7 +836,7 @@ async fn approves_exact_contract_call_once_on_anvil() {
             "topic": topic, "id": id, "handle": format!("{id:0>32}"),
             "chain": 1, "method": "personal_sign", "verified_origin": origin,
             "params_json": json!([Bytes::copy_from_slice(login.as_bytes()), address]).to_string(),
-            "expires_at": now() + 120,
+            "expires_at": now() + SESSION_LIFETIME,
         }))
         .unwrap()
     };
