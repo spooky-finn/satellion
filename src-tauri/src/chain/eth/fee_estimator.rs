@@ -148,7 +148,7 @@ impl FeeEstimator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eth::{config::EthereumConfig, new_provider, new_provider_anvil};
+    use crate::eth::{config::EthereumConfig, new_provider};
 
     fn get_config() -> EthereumConfig {
         EthereumConfig {
@@ -172,7 +172,7 @@ mod tests {
             ]),
             oldest_block: 100,
         };
-        let estimator = FeeEstimator::new(new_provider_anvil(get_config()));
+        let estimator = FeeEstimator::new(new_provider(get_config()));
         (estimator, fee_history)
     }
 

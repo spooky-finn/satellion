@@ -816,6 +816,49 @@ async fn approves_exact_contract_call_once_on_anvil() {
         address
     );
 
+    // Exercise the full grant → preview → EIP-191 signature path with the
+    // original bytes, including the explicit scheme and default HTTPS port.
+    let login = format!(
+        "https://swap.example:443 wants you to sign in with your Ethereum account:\n{}\n\n\nURI: https://swap.example/login\nVersion: 1\nChain ID: 1\nNonce: AbCd0123\nIssued At: 2025-02-17T18:00:00Z",
+        address.to_checksum(None)
+    );
+    let login_request = |id: &str, origin: Option<&str>| -> WalletConnectRequest {
+        serde_json::from_value(json!({
+            "topic": topic, "id": id, "handle": format!("{id:0>32}"),
+            "chain": 1, "method": "personal_sign", "verified_origin": origin,
+            "params_json": json!([Bytes::copy_from_slice(login.as_bytes()), address]).to_string(),
+            "expires_at": now() + 120,
+        }))
+        .unwrap()
+    };
+    let unverified = login_request("13", None);
+    assert!(
+        prepare_request(&unverified, &config, &sk, &db)
+            .await
+            .is_err()
+    );
+    let verified = login_request("14", Some("https://swap.example"));
+    let sign_in = prepare_request(&verified, &config, &sk, &db).await.unwrap();
+    assert!(
+        sign_in
+            .fields
+            .contains(&("Relying party".into(), "https://swap.example".into()))
+    );
+    let signed = approve_request(&verified.handle, &config, &sk, async |_| Ok(true))
+        .await
+        .unwrap();
+    let WalletConnectOutcome::Signature { signature } = signed else {
+        panic!("expected a sign-in signature");
+    };
+    assert_eq!(
+        signature
+            .parse::<Signature>()
+            .unwrap()
+            .recover_address_from_msg(login.as_bytes())
+            .unwrap(),
+        address
+    );
+
     prepare_request(&message("5"), &config, &sk, &db)
         .await
         .unwrap();

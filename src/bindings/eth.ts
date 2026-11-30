@@ -117,6 +117,9 @@ async walletconnectApprove(handle: string) : Promise<Result<WalletConnectOutcome
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Check the original native grant before publishing a sensitive response.
+ */
 async walletconnectPublication(topic: string, id: string, handle: string, published: boolean) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("walletconnect_publication", { topic, id, handle, published }) };

@@ -3,7 +3,7 @@ import { createServer } from 'vite'
 export async function load_walletconnect_vm(t) {
   const vite = await createServer({
     logLevel: 'error',
-    server: { middlewareMode: true, hmr: false, watch: null },
+    server: { middlewareMode: true, ws: false, hmr: false, watch: null },
   })
   t.after(() => vite.close())
   const { WalletConnectVM } = await vite.ssrLoadModule(
