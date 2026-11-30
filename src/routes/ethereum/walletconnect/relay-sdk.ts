@@ -119,6 +119,9 @@ export async function open_sdk(project_id: string, handlers: RelayHandlers) {
     telemetryEnabled: false,
     logger: 'silent',
   })
+  // Core 2.25.0 skips the telemetry opt-out in its startup event. WalletKit
+  // calls this hook during initialization, before it accepts any pairing.
+  core.eventClient.init = async () => {}
   const client = await WalletKit.init({
     core,
     metadata: {
