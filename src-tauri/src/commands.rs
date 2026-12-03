@@ -16,7 +16,7 @@ use crate::{
     },
     mnemonic,
     repository::{TxQuery, TxRecord, TxRepository},
-    session::{SK, Session},
+    session::{SK, Session, SessionRevocation},
     system::biometric,
     wallet_keeper::{CreationFlow, WalletKeeper},
 };
@@ -200,6 +200,7 @@ async fn do_unlock(
     wallet_keeper: &WalletKeeper,
     sk: &SK,
     config: &Mutex<Config>,
+    generation: u64,
 ) -> Result<UnlockDto, String> {
     let cfg = config.lock().await.clone();
     let mut wallet = wallet_keeper
@@ -210,7 +211,7 @@ async fn do_unlock(
     let (ethereum, bitcoin) = (wallet.eth.unlock()?, wallet.btc.unlock()?);
 
     let session = Session::new(wallet, cfg.session_inactivity_timeout());
-    sk.lock().await.set(session);
+    sk.lock().await.set_at(session, generation)?;
 
     Ok(UnlockDto {
         ethereum,
@@ -228,6 +229,7 @@ pub async fn unlock_wallet(
     wallet_keeper: tauri::State<'_, WalletKeeper>,
     sk: tauri::State<'_, SK>,
     config: tauri::State<'_, Mutex<Config>>,
+    revocation: tauri::State<'_, SessionRevocation>,
 ) -> Result<UnlockDto, String> {
     let result = do_unlock(
         &wallet_name,
@@ -235,10 +237,25 @@ pub async fn unlock_wallet(
         wallet_keeper.inner(),
         sk.inner(),
         config.inner(),
+        revocation.generation(),
     )
     .await;
     passphrase.zeroize();
     result
+}
+
+#[specta]
+#[tauri::command]
+pub async fn lock_wallet(
+    sk: tauri::State<'_, SK>,
+    revocation: tauri::State<'_, SessionRevocation>,
+) -> Result<(), String> {
+    revocation.revoke();
+    let sk = sk.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        sk.lock().await.drop_revoked();
+    });
+    Ok(())
 }
 
 #[specta]
@@ -249,7 +266,9 @@ pub async fn unlock_wallet_with_biometric(
     wallet_keeper: tauri::State<'_, WalletKeeper>,
     sk: tauri::State<'_, SK>,
     config: tauri::State<'_, Mutex<Config>>,
+    revocation: tauri::State<'_, SessionRevocation>,
 ) -> Result<UnlockDto, String> {
+    let generation = revocation.generation();
     let passphrase = biometric::prompt_unlock(&wallet_name).await?;
     do_unlock(
         &wallet_name,
@@ -257,6 +276,7 @@ pub async fn unlock_wallet_with_biometric(
         wallet_keeper.inner(),
         sk.inner(),
         config.inner(),
+        generation,
     )
     .await
 }

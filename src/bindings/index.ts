@@ -45,6 +45,14 @@ async unlockWallet(walletName: string, passphrase: string) : Promise<Result<Unlo
     else return { status: "error", error: e  as any };
 }
 },
+async lockWallet() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("lock_wallet") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async unlockWalletWithBiometric(walletName: string) : Promise<Result<UnlockDto, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("unlock_wallet_with_biometric", { walletName }) };

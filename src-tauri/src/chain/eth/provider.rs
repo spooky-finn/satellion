@@ -1,10 +1,28 @@
 use std::time::Duration;
 
-use alloy::{providers::RootProvider, rpc::client::RpcClient};
+use alloy::{
+    consensus::TxEnvelope, primitives::B256, providers::RootProvider, rpc::client::RpcClient,
+};
 use alloy_provider::{DynProvider, Provider, ProviderBuilder};
 use tauri::Url;
 
 use crate::{config::Config, eth::config::EthereumConfig};
+
+pub(super) async fn broadcast_signed(
+    provider: &DynProvider,
+    tx: TxEnvelope,
+) -> Result<B256, String> {
+    let expected = *tx.tx_hash();
+    let pending = provider.send_tx_envelope(tx).await.map_err(|_| {
+        format!("RPC did not confirm broadcast. Check transaction {expected} before retrying.")
+    })?;
+    if pending.tx_hash() != &expected {
+        return Err(format!(
+            "RPC returned an unexpected hash. Check transaction {expected} before retrying."
+        ));
+    }
+    Ok(expected)
+}
 
 pub fn select_provider(config: Config) -> DynProvider {
     if config.eth.anvil {
