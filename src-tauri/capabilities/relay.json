@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "walletconnect-relay",
+  "description": "Disposable WalletKit WebView",
+  "webviews": ["wc-relay-*"],
+  "permissions": ["relay-messages"]
+}

@@ -9,6 +9,7 @@ pub mod event_emitter;
 pub mod mnemonic;
 mod native_approval;
 pub mod persistence;
+pub mod relay_host;
 pub mod repository;
 pub mod schema;
 pub mod session;

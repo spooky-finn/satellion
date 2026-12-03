@@ -368,10 +368,15 @@ pub async fn get_config_schema() -> Result<String, String> {
 #[tracing::instrument(name = "set_config", skip_all, err)]
 pub async fn set_config(
     input: Config,
+    relay: tauri::State<'_, crate::relay_host::RelayHost>,
     config: tauri::State<'_, Mutex<Config>>,
 ) -> Result<(), String> {
+    let mut config = config.lock().await;
+    if input.tor.enabled || input.eth.anvil {
+        relay.retire(None).await?;
+    }
     input.save()?;
-    *config.lock().await = input;
+    *config = input;
     Ok(())
 }
 
