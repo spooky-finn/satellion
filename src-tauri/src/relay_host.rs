@@ -12,7 +12,7 @@ use tauri::{
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::Config;
+use crate::{config::Config, session::SK};
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -53,7 +53,7 @@ pub struct RelayHost(Mutex<Option<Host>>);
 impl RelayHost {
     /// Caller holds the configuration lock when changing network policy.
     /// Keep the handle on failure so a retry must still prove destruction.
-    pub(crate) async fn retire(&self, label: Option<&str>) -> Result<(), String> {
+    pub(crate) async fn retire(&self, label: Option<&str>, sk: &SK) -> Result<(), String> {
         let mut current = self.0.lock().await;
         let Some(host) = current.as_ref() else {
             return Ok(());
@@ -72,6 +72,7 @@ impl RelayHost {
                 .await
                 .map_err(|_| "The WalletConnect WebView did not close. Try again.")?;
         }
+        sk.lock().await.clear_walletconnect();
         *current = None;
         Ok(())
     }
@@ -82,6 +83,7 @@ pub async fn walletconnect_host_open(
     app: AppHandle,
     hosts: State<'_, RelayHost>,
     config: State<'_, Mutex<Config>>,
+    sk: State<'_, SK>,
     context: String,
     events: Channel<RelayMessage>,
 ) -> Result<(), String> {
@@ -95,7 +97,7 @@ pub async fn walletconnect_host_open(
     }
     // A reloaded main window has lost its previous channel and context ID.
     // Retire its host before handing the replacement a new pair of channels.
-    hosts.retire(None).await?;
+    hosts.retire(None, &sk).await?;
     let mut current = hosts.0.lock().await;
     let builder = WebviewWindowBuilder::new(
         &app,
@@ -206,9 +208,12 @@ pub async fn walletconnect_host_send(
 #[tauri::command]
 pub async fn walletconnect_host_dispose(
     hosts: State<'_, RelayHost>,
+    sk: State<'_, SK>,
     context: String,
 ) -> Result<(), String> {
-    hosts.retire(Some(&format!("wc-relay-{context}"))).await
+    hosts
+        .retire(Some(&format!("wc-relay-{context}")), &sk)
+        .await
 }
 
 pub fn install(app: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {

@@ -13,6 +13,7 @@ use crate::{
     eth::{
         self, PriceFeed,
         constants::{BTC_USD_PRICE_FEED, ETH_USD_PRICE_FEED},
+        walletconnect::{WalletConnectConfig, WalletConnectConfigChange},
     },
     mnemonic,
     repository::{TxQuery, TxRecord, TxRepository},
@@ -116,7 +117,11 @@ pub async fn add_account(
         BlockChain::Bitcoin => wallet.btc.create_account(label),
         BlockChain::Ethereum => wallet.eth.create_account(label),
     };
-    wallet.persist()?;
+    let result = wallet.persist();
+    if chain == BlockChain::Ethereum {
+        sk.clear_walletconnect();
+    }
+    result?;
     Ok(account_index)
 }
 
@@ -130,12 +135,16 @@ pub async fn switch_account(
 ) -> Result<(), String> {
     let mut sk = sk.lock().await;
     let wallet = sk.wallet()?;
+    let eth_account_changed = chain == BlockChain::Ethereum && wallet.eth.active_account != account;
     match chain {
         BlockChain::Bitcoin => wallet.btc.active_account = account,
         BlockChain::Ethereum => wallet.eth.switch_account(account)?,
     }
-    wallet.persist()?;
-    Ok(())
+    let result = wallet.persist();
+    if eth_account_changed {
+        sk.clear_walletconnect();
+    }
+    result
 }
 
 #[specta]
@@ -370,14 +379,19 @@ pub async fn set_config(
     input: Config,
     relay: tauri::State<'_, crate::relay_host::RelayHost>,
     config: tauri::State<'_, Mutex<Config>>,
-) -> Result<(), String> {
+    sk: tauri::State<'_, SK>,
+) -> Result<WalletConnectConfigChange, String> {
     let mut config = config.lock().await;
     if input.tor.enabled || input.eth.anvil {
-        relay.retire(None).await?;
+        relay.retire(None, &sk).await?;
     }
     input.save()?;
+    let change = WalletConnectConfig::from(&*config).change_to(&WalletConnectConfig::from(&input));
+    if change != WalletConnectConfigChange::Unchanged {
+        sk.lock().await.clear_walletconnect();
+    }
     *config = input;
-    Ok(())
+    Ok(change)
 }
 
 #[specta]

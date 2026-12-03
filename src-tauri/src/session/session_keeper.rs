@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    eth::walletconnect::WalletConnectState,
     event_emitter::{EventEmitter, EventEmitterTrait},
     wallet::Wallet,
 };
@@ -16,6 +17,7 @@ pub struct Session {
     pub wallet: Wallet,
     pub activated_at: DateTime<Utc>,
     pub inactivity_timeout: Duration,
+    pub(crate) walletconnect: WalletConnectState,
     access: SessionAccess,
 }
 
@@ -95,6 +97,7 @@ impl Session {
             wallet,
             activated_at: Utc::now(),
             inactivity_timeout,
+            walletconnect: WalletConnectState::default(),
             access: SessionAccess::default(),
         }
     }
@@ -176,6 +179,12 @@ impl SessionKeeper {
             }
             action(session)
         })
+    }
+
+    pub(crate) fn clear_walletconnect(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.walletconnect = WalletConnectState::default();
+        }
     }
 
     pub fn set(&mut self, mut session: Session) {

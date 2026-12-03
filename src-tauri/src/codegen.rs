@@ -69,6 +69,9 @@ pub fn handlers() -> tauri_specta::Builder {
                 eth::commands::track_token,
                 eth::commands::untrack_token,
                 eth::commands::anvil_set_initial_balances,
+                eth::walletconnect::walletconnect_settings,
+                eth::walletconnect::walletconnect_authorize,
+                eth::walletconnect::walletconnect_disconnect,
             ])
             .export(lang, "../src/bindings/eth.ts")
             .expect("Failed to export TypeScript bindings");
@@ -120,5 +123,8 @@ pub fn handlers() -> tauri_specta::Builder {
         eth::commands::track_token,
         eth::commands::untrack_token,
         eth::commands::anvil_set_initial_balances,
+        eth::walletconnect::walletconnect_settings,
+        eth::walletconnect::walletconnect_authorize,
+        eth::walletconnect::walletconnect_disconnect,
     ])
 }
