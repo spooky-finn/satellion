@@ -3,7 +3,8 @@
 
   let { vm }: { vm: WalletConnectVM } = $props()
 
-  const pairing_disabled = $derived(vm.busy || vm.waiting)
+  const busy = $derived(vm.busy || vm.busy_approving)
+  const pairing_disabled = $derived(busy || vm.waiting)
 
   function connect(event: SubmitEvent) {
     event.preventDefault()
@@ -34,6 +35,8 @@
           Waiting for dApp…
         {:else if vm.busy}
           Connecting…
+        {:else if vm.busy_approving}
+          Processing request…
         {/if}
       </p>
       <button

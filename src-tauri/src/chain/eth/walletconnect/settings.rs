@@ -1,7 +1,7 @@
 use serde::Serialize;
 use specta::Type;
 
-use super::METHODS;
+use super::request::METHODS;
 use crate::{config::Config, eth::config::EthereumConfig};
 
 #[derive(Serialize, Type)]
@@ -145,4 +145,12 @@ impl<'a> WalletConnectConfig<'a> {
             methods: METHODS.iter().map(|method| method.to_string()).collect(),
         }
     }
+}
+
+pub(super) fn network_name(chain: u32) -> &'static str {
+    MAINNETS
+        .iter()
+        .chain(&TESTNETS)
+        .find(|network| network.chain.id == chain)
+        .map_or("Unknown network", |network| network.chain.name)
 }

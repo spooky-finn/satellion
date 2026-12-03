@@ -3,17 +3,34 @@
   import Modal from '../../../components/Modal.svelte'
   import type { WalletConnectVM } from '../view_model/walletconnect.svelte'
   import WalletConnectOverview from './WalletConnectOverview.svelte'
+  import WalletConnectReview from './WalletConnectReview.svelte'
 
   let { vm }: { vm: WalletConnectVM } = $props()
 
+  const request = $derived(vm.request)
   const proposal = $derived(vm.proposal)
-  const peer = $derived(proposal?.peer)
+  const peer = $derived(request?.peer ?? proposal?.peer)
+  const busy = $derived(vm.busy || vm.busy_approving)
+  const review_busy = $derived(request ? vm.busy_approving : vm.busy)
+  const title = $derived(
+    request
+      ? (request.review?.title ?? 'Review dApp request')
+      : proposal
+        ? 'Connect dApp'
+        : 'WalletConnect',
+  )
+
+  function decide(approved: boolean) {
+    if (request) void vm.decide_request(approved)
+    else if (proposal) void vm.decide_proposal(approved)
+  }
 </script>
 
 <Modal
   open={vm.open}
-  title={proposal ? 'Connect dApp' : 'WalletConnect'}
-  busy={vm.busy}
+  {title}
+  {busy}
+  wide={!!request}
   onclose={() => vm.close()}
 >
   {#if vm.error}
@@ -39,7 +56,20 @@
     </div>
   {/if}
 
-  {#if proposal}
+  {#if request}
+    {#if request.review}
+      <WalletConnectReview
+        review={request.review}
+        chain={request.chain}
+        chain_name={id => vm.chain_name(id)}
+      />
+    {:else}
+      <p role="status">Preparing request on {vm.chain_name(request.chain)}…</p>
+    {/if}
+    {#if vm.busy_approving}
+      <p role="status">Processing request…</p>
+    {/if}
+  {:else if proposal}
     <section class="stack compact">
       <h3>Permissions by network</h3>
       <dl class="stack compact">
@@ -72,26 +102,28 @@
     {#if vm.busy}
       <p role="status">Processing connection…</p>
     {/if}
+  {:else}
+    <WalletConnectOverview {vm} />
+  {/if}
+  {#if request || proposal}
     <div class="row actions">
       <button
         type="button"
         class="btn btn-plain"
-        disabled={vm.busy}
-        onclick={() => vm.decide_proposal(false)}
+        disabled={review_busy}
+        onclick={() => decide(false)}
       >
         Reject
       </button>
       <button
         type="button"
         class="btn preset-filled-primary-500"
-        disabled={vm.busy}
-        onclick={() => vm.decide_proposal(true)}
+        disabled={review_busy || (!!request && !request.review)}
+        onclick={() => decide(true)}
       >
-        Connect
+        {request ? 'Review in system dialog' : 'Connect'}
       </button>
     </div>
-  {:else}
-    <WalletConnectOverview {vm} />
   {/if}
 </Modal>
 

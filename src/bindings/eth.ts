@@ -92,6 +92,30 @@ async walletconnectDisconnect(topic: string) : Promise<Result<null, string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async walletconnectPrepare(request: WalletConnectRequest) : Promise<Result<WalletConnectReview, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("walletconnect_prepare", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async walletconnectReject(handle: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("walletconnect_reject", { handle }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async walletconnectApprove(handle: string) : Promise<Result<WalletConnectOutcome, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("walletconnect_approve", { handle }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -117,6 +141,9 @@ export type WalletBalance = { wei: string; tokens: TokenBalance[] }
 export type WalletConnectChain = { id: number; name: string }
 export type WalletConnectChainGrant = { id: number; methods: string[]; events: string[] }
 export type WalletConnectGrant = { topic: string; address: string; origin: string | null; sdk_verified_origin: string | null; expires_at: number; chains: WalletConnectChainGrant[] }
+export type WalletConnectOutcome = { kind: "rejected" } | { kind: "expired" } | { kind: "signature"; signature: string }
+export type WalletConnectRequest = { topic: string; id: string; handle: string; chain: number; method: string; verified_origin: string | null; params_json: string; expires_at: number }
+export type WalletConnectReview = { title: string; target: string | null; details: string | null; fields: ([string, string])[] }
 export type WalletConnectSettings = { project_id: string; disabled_reason: string | null; chains: WalletConnectChain[]; methods: string[] }
 
 /** tauri-specta globals **/

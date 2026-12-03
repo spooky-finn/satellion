@@ -200,6 +200,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-sol-type-parser",
  "alloy-sol-types",
+ "derive_more 2.1.1",
  "itoa",
  "serde",
  "serde_json",
@@ -6034,6 +6035,7 @@ version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "alloy",
+ "alloy-dyn-abi",
  "alloy-node-bindings",
  "alloy-provider",
  "alloy-signer-local",
@@ -6069,6 +6071,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shush-rs",
+ "siwe",
  "specta",
  "specta-typescript",
  "strum 0.28.0",
@@ -6581,6 +6584,22 @@ name = "siphasher"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2aa850e253778c88a04c3d7323b043aeda9d3e30d5971937c1855769763678e"
+
+[[package]]
+name = "siwe"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95bdefc0eedf06440b27092fbfe33f2cb493ad6a3423aa12cfe7f2aac44bd618"
+dependencies = [
+ "hex",
+ "http",
+ "iri-string",
+ "k256",
+ "rand 0.8.5",
+ "sha3",
+ "thiserror 1.0.69",
+ "time",
+]
 
 [[package]]
 name = "slab"

@@ -1,27 +1,32 @@
 use alloy::primitives::Address;
-use tauri::State;
+use tauri::{AppHandle, State};
 use tokio::sync::Mutex;
 
 use crate::{
     chain_trait::SecureKey,
     config::Config,
+    native_approval,
     session::{SK, Session},
     utils,
 };
 
+mod approval;
+mod request;
+mod review;
 mod settings;
 mod state;
+mod typed_data;
 
 #[cfg(test)]
 mod tests;
 
+pub use approval::WalletConnectOutcome;
+pub use request::WalletConnectRequest;
+pub use review::WalletConnectReview;
 pub(crate) use settings::WalletConnectConfig;
 pub use settings::{WalletConnectConfigChange, WalletConnectSettings};
 pub use state::WalletConnectGrant;
 pub(crate) use state::WalletConnectState;
-
-// Pairing can share the account before the wallet supports request methods.
-const METHODS: &[&str] = &[];
 
 #[specta::specta]
 #[tauri::command]
@@ -56,6 +61,67 @@ pub async fn walletconnect_disconnect(topic: String, sk: State<'_, SK>) -> Resul
         session.walletconnect.disconnect(&topic);
     }
     Ok(())
+}
+
+#[specta::specta]
+#[tauri::command]
+pub async fn walletconnect_prepare(
+    request: WalletConnectRequest,
+    config: State<'_, Mutex<Config>>,
+    sk: State<'_, SK>,
+) -> Result<WalletConnectReview, String> {
+    request::prepare_request(&request, &config, &sk).await
+}
+
+#[specta::specta]
+#[tauri::command]
+pub async fn walletconnect_reject(handle: String, sk: State<'_, SK>) -> Result<(), String> {
+    if let Ok(session) = sk.lock().await.unexpired_session() {
+        session.walletconnect.reject(&handle);
+    }
+    Ok(())
+}
+
+#[specta::specta]
+#[tauri::command]
+pub async fn walletconnect_approve(
+    handle: String,
+    app: AppHandle,
+    config: State<'_, Mutex<Config>>,
+    sk: State<'_, SK>,
+) -> Result<WalletConnectOutcome, String> {
+    approval::approve_request(&handle, &config, &sk, async |approval| {
+        let review = &approval.prepared.review;
+        native_approval::confirm(
+            &app,
+            &review.title,
+            &approval.description(),
+            &review.title,
+            || approval.ensure_active(),
+        )
+        .await
+    })
+    .await
+}
+
+pub(crate) async fn dispatch_publication(
+    config: &Config,
+    sk: &SK,
+    topic: &str,
+    id: &str,
+    handle: &str,
+    send: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    WalletConnectConfig::enabled(config)?;
+    let mut keeper = sk.lock().await;
+    let access = keeper.unexpired_session()?.access().clone();
+    keeper.with_current_session(&access, |session| {
+        let address = active_address(session)?;
+        session
+            .walletconnect
+            .publication(topic, id, handle, address, now())?;
+        send()
+    })
 }
 
 fn now() -> u32 {
