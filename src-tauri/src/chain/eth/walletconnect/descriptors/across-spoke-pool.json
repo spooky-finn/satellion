@@ -1,0 +1,57 @@
+{
+  "context": {
+    "contract": {
+      "deployments": [
+        {
+          "chainId": 1,
+          "address": "0x5c7bcd6e7de5423a257d81b442095a1a6ced35c5"
+        },
+        {
+          "chainId": 8453,
+          "address": "0x09aea4b2242abc8bb4bb78d537a67a245a7bec64"
+        },
+        {
+          "chainId": 11155111,
+          "address": "0x5ef6c01e11889d86803e0b23e3cb3f9e9d97b662"
+        },
+        {
+          "chainId": 84532,
+          "address": "0x82b564983ae7274c86695917bbf8c99ecb6f0f8f"
+        }
+      ]
+    }
+  },
+  "metadata": {
+    "owner": "Across"
+  },
+  "display": {
+    "formats": {
+      "deposit(bytes32 depositor,bytes32 recipient,bytes32 inputToken,bytes32 outputToken,uint256 inputAmount,uint256 outputAmount,uint256 destinationChainId,bytes32 exclusiveRelayer,uint32 quoteTimestamp,uint32 fillDeadline,uint32 exclusivityParameter,bytes message)": {
+        "intent": "Bridge via Across",
+        "fields": [
+          {
+            "path": "fillDeadline",
+            "label": "Fill deadline (UTC)",
+            "format": "date",
+            "params": {
+              "encoding": "timestamp"
+            }
+          }
+        ]
+      },
+      "depositV3(address depositor,address recipient,address inputToken,address outputToken,uint256 inputAmount,uint256 outputAmount,uint256 destinationChainId,address exclusiveRelayer,uint32 quoteTimestamp,uint32 fillDeadline,uint32 exclusivityParameter,bytes message)": {
+        "intent": "Bridge via Across",
+        "fields": [
+          {
+            "path": "fillDeadline",
+            "label": "Fill deadline (UTC)",
+            "format": "date",
+            "params": {
+              "encoding": "timestamp"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

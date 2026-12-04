@@ -1,0 +1,44 @@
+{
+  "context": {
+    "contract": {
+      "deployments": [
+        {
+          "chainId": 1,
+          "address": "0x4e9ef0a5fe749079dd11e68aad5d75fccfaaf9af"
+        },
+        {
+          "chainId": 8453,
+          "address": "0x4e9ef0a5fe749079dd11e68aad5d75fccfaaf9af"
+        },
+        {
+          "chainId": 11155111,
+          "address": "0x10d8b8daa26d307489803e10477de69c0492b610"
+        },
+        {
+          "chainId": 84532,
+          "address": "0x10d8b8daa26d307489803e10477de69c0492b610"
+        }
+      ]
+    }
+  },
+  "metadata": {
+    "owner": "Across"
+  },
+  "display": {
+    "formats": {
+      "depositNative(address spokePool,address depositor,bytes32 recipient,address inputToken,uint256 inputAmount,bytes32 outputToken,uint256 outputAmount,uint256 destinationChainId,bytes32 exclusiveRelayer,uint32 quoteTimestamp,uint32 fillDeadline,uint32 exclusivityParameter,bytes message)": {
+        "intent": "Bridge via Across",
+        "fields": [
+          {
+            "path": "fillDeadline",
+            "label": "Fill deadline (UTC)",
+            "format": "date",
+            "params": {
+              "encoding": "timestamp"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

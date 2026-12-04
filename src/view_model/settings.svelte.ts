@@ -74,15 +74,17 @@ export class SettingsVM {
   }
 
   async request_config() {
-    const config = await commands.getConfig().then(unwrap_result)
-
-    this.config = config
+    this.config = await commands.getConfig().then(unwrap_result)
   }
 
   async save() {
     if (!this.config) return
 
-    const res = await commands.setConfig(this.config)
+    const input = $state.snapshot(this.config)
+    const save = () => commands.setConfig(input)
+    const res = input.tor.enabled
+      ? await this.wallet.walletconnect.while_relay_offline(save)
+      : await save()
 
     if (res.status === 'error') {
       notifier.err(res.error)
@@ -90,6 +92,9 @@ export class SettingsVM {
       return
     }
 
+    if (!input.tor.enabled && res.data !== 'unchanged') {
+      await this.wallet.walletconnect.reset(res.data === 'reset_and_notify')
+    }
     this.restart_hint = true
   }
 

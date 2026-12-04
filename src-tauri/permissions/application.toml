@@ -1,0 +1,64 @@
+# Commands in the wallet WebView. Adding a new application command requires
+# explicitly granting it here, including in release builds.
+[[permission]]
+identifier = "wallet-commands"
+description = "Wallet operations in the main WebView"
+commands.allow = [
+  "generate_mnemonic",
+  "mnemonic_wordlist",
+  "create_wallet",
+  "get_wallets",
+  "unlock_wallet",
+  "lock_wallet",
+  "unlock_wallet_with_biometric",
+  "is_biometric_unlock_supported",
+  "is_biometric_unlock_enabled",
+  "enable_biometric_unlock",
+  "disable_biometric_unlock",
+  "rename_wallet",
+  "forget_wallet",
+  "get_config",
+  "get_config_schema",
+  "set_config",
+  "add_account",
+  "switch_account",
+  "rename_account",
+  "switch_blockchain",
+  "price_feed",
+  "validate_address",
+  "list_transactions",
+  "derive_external_address",
+  "next_unused_index",
+  "get_external_addresess",
+  "get_utxos",
+  "sync_utxos",
+  "discover_wallet",
+  "account_info",
+  "chain_tip",
+  "build_tx",
+  "broadcast_tx",
+  "bump_fee_cpfp",
+  "ethereum_account_info",
+  "get_network_status",
+  "get_wallet_balance",
+  "estimate_transfer",
+  "execute_transfer",
+  "track_token",
+  "untrack_token",
+  "anvil_set_initial_balances",
+  "walletconnect_settings",
+  "walletconnect_authorize",
+  "walletconnect_disconnect",
+  "walletconnect_prepare",
+  "walletconnect_reject",
+  "walletconnect_approve",
+  "walletconnect_publication",
+  "walletconnect_host_open",
+  "walletconnect_host_send",
+  "walletconnect_host_dispose",
+]
+
+[[permission]]
+identifier = "relay-messages"
+description = "Register a private channel and return WalletConnect messages"
+commands.allow = ["walletconnect_host_listen", "walletconnect_host_message"]
