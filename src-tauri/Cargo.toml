@@ -3,7 +3,7 @@ members = ["walletconnect"]
 
 [package]
 name = "satellion"
-version = "0.3.0"
+version = "0.3.1"
 description = "Another Bitcoin & Ethereum light wallet"
 authors = ["Fin"]
 edition = "2024"
