@@ -1,84 +1,50 @@
-//! The network-owning WalletKit WebView has a separate ephemeral data store.
-//! Its native identity selects the destination. IPC callers cannot choose
-//! another WebView or a wallet command through this bridge. Only Rust and the
-//! relay exchange SDK storage; the wallet UI receives session summaries.
-use std::time::Duration;
+//! The native WebView label selects the relay. Hold locks in configuration →
+//! host → wallet → revocation order, including the final IPC handoff.
+mod access;
+mod bridge;
+mod window;
 
-use serde_json::Value;
-use tauri::{
-    AppHandle, Manager, State, Webview, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent, ipc::Channel, utils::config::BackgroundThrottlingPolicy,
-    webview::NewWindowResponse,
-};
+#[cfg(test)]
+mod tests;
+
+use tauri::{AppHandle, Manager, State, Webview, WindowEvent, ipc::Channel};
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
-
-use super::{WalletConnectConfig, now, persistence};
-use crate::{
-    config::Config,
-    eth::walletconnect::active_address,
-    session::{SK, SessionAccess},
-};
 use walletconnect_core::{
     Storage,
-    relay::{RelayCommand, RelayMessage, exceeds_limit},
-    session_checkpoint,
+    relay::{RelayCommand, RelayMessage},
 };
 
-/// Keep the native session and revocation locks through the channel send.
-pub(crate) async fn dispatch(
-    command: RelayCommand,
-    config: &Config,
-    sk: &SK,
-    send: impl FnOnce(RelayCommand) -> Result<(), String>,
-) -> Result<(), String> {
-    let Some(publication) = command.publication()? else {
-        return send(command);
-    };
-    WalletConnectConfig::enabled(config)?;
-    let mut keeper = sk.lock().await;
-    let access = keeper.unexpired_session()?.access().clone();
-    keeper.with_current_session(&access, |session| {
-        session.walletconnect.publication(
-            &publication.topic,
-            &publication.id,
-            &publication.handle,
-            active_address(session)?,
-            now(),
-        )?;
-        send(command)
-    })
-}
+pub(crate) use access::RelayAccess;
+use bridge::RelayBridge;
+use window::RelayWindow;
 
-enum RelayLink {
-    Waiting,
-    Connected {
-        channel: Channel<RelayCommand>,
-        init_sent: bool,
-    },
-    Retiring,
-}
+use super::WalletConnectConfig;
+use crate::{config::Config, session::SK};
 
 struct Host {
-    window: WebviewWindow,
-    wallet: Channel<RelayMessage>,
-    relay: RelayLink,
-    destroyed: CancellationToken,
-    access: SessionAccess,
-    scope: String,
-    // Approval is serialized by the wallet UI. Authorization consumes this once.
-    checkpoint: Option<(String, Storage)>,
+    window: RelayWindow,
+    access: RelayAccess,
+    // Retirement drops both channels and unclaimed keys before attempting teardown.
+    bridge: Option<RelayBridge>,
 }
 
 impl Host {
-    fn ensure_active(&self) -> Result<(), String> {
-        if self.access.is_cancelled()
-            || self.destroyed.is_cancelled()
-            || matches!(self.relay, RelayLink::Retiring)
-        {
+    fn active<'a>(
+        current: &'a mut Option<Self>,
+        label: Option<&str>,
+    ) -> Result<(&'a RelayAccess, &'a mut RelayBridge), String> {
+        let host = current
+            .as_mut()
+            .filter(|host| label.is_none_or(|label| host.window.label() == label))
+            .ok_or("Inactive WalletConnect host")?;
+        if host.access.revoked() || host.window.is_destroyed() {
             return Err("WalletConnect host was revoked".into());
         }
-        Ok(())
+        let bridge = host
+            .bridge
+            .as_mut()
+            .ok_or("WalletConnect host was revoked")?;
+        Ok((&host.access, bridge))
     }
 }
 
@@ -86,22 +52,17 @@ impl Host {
 pub struct RelayHost(Mutex<Option<Host>>);
 
 impl RelayHost {
-    pub(crate) async fn take_checkpoint(
+    pub(super) async fn take_checkpoint(
         &self,
         topic: &str,
-    ) -> Result<(SessionAccess, String, Storage), String> {
+    ) -> Result<(RelayAccess, Storage), String> {
         let mut current = self.0.lock().await;
-        let host = current.as_mut().ok_or("Inactive WalletConnect host")?;
-        host.ensure_active()?;
-        let (_, storage) = host
-            .checkpoint
-            .take_if(|(approved, _)| approved == topic)
-            .ok_or("The WalletConnect session has no saved relay keys")?;
-        Ok((host.access.clone(), host.scope.clone(), storage))
+        let (access, bridge) = Host::active(&mut current, None)?;
+        Ok((access.clone(), bridge.take_checkpoint(topic)?))
     }
 
-    /// Caller holds the configuration lock when changing network policy.
-    /// Keep the handle on failure so a retry must still prove destruction.
+    /// Policy changes hold the config lock until destruction is acknowledged.
+    /// A failed close retains only the handle needed to retry, never live IPC.
     pub(crate) async fn retire(&self, label: Option<&str>, sk: &SK) -> Result<(), String> {
         let mut current = self.0.lock().await;
         let Some(host) = current.as_mut() else {
@@ -110,28 +71,9 @@ impl RelayHost {
         if label.is_some_and(|label| host.window.label() != label) {
             return Ok(());
         }
-        // Even a failed destroy must leave the host unable to resume IPC.
-        host.relay = RelayLink::Retiring;
-        host.checkpoint = None;
-        {
-            // Revoke live grants even if destruction fails, but never clear a
-            // replacement wallet session while retrying an old teardown.
-            let mut keeper = sk.lock().await;
-            if !host.access.is_cancelled() {
-                keeper.clear_walletconnect();
-            }
-        }
-        if !host.destroyed.is_cancelled() {
-            // Wry dispatches WebView close and window destruction on its UI
-            // thread. Drop the browser first; Destroyed acknowledges the queue.
-            AsRef::<Webview>::as_ref(&host.window)
-                .close()
-                .map_err(|e| e.to_string())?;
-            host.window.destroy().map_err(|e| e.to_string())?;
-            tokio::time::timeout(Duration::from_secs(8), host.destroyed.cancelled())
-                .await
-                .map_err(|_| "The WalletConnect WebView did not close. Try again.")?;
-        }
+        host.bridge = None;
+        host.access.clear_grants(sk).await;
+        host.window.destroy().await?;
         *current = None;
         Ok(())
     }
@@ -149,63 +91,16 @@ pub async fn walletconnect_host_open(
     if context.len() != 32 || !context.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid WalletConnect context".into());
     }
-    // Serialize creation with policy persistence, including IPC already in flight.
     let config = config.lock().await;
     WalletConnectConfig::enabled(&config)?;
-    // A reloaded main window has lost its previous channel and context ID.
-    // Retire its host before handing the replacement a new pair of channels.
+    // A reloaded main window has lost its old context. Never overlap SDK hosts.
     hosts.retire(None, &sk).await?;
     let mut current = hosts.0.lock().await;
-    let (access, scope) = {
-        let mut sk = sk.lock().await;
-        let session = sk.unexpired_session()?;
-        (
-            session.access().clone(),
-            persistence::scope(&config, &session.wallet),
-        )
-    };
-    let builder = WebviewWindowBuilder::new(
-        &app,
-        format!("wc-relay-{context}"),
-        WebviewUrl::App("relay.html".into()),
-    )
-    .visible(false)
-    .focused(false)
-    .focusable(false)
-    .skip_taskbar(true)
-    .incognito(true)
-    // The relay must keep processing WebSocket messages with its window hidden.
-    .background_throttling(BackgroundThrottlingPolicy::Disabled)
-    .devtools(false)
-    .on_new_window(|_, _| NewWindowResponse::Deny)
-    .on_download(|_, _| false);
-    // Tauri caches GTK protocol registrations by data directory. Give each
-    // incognito WebView its own key so Wry installs the app and IPC schemes
-    // on its new ephemeral WebKit context, including after a second open.
-    #[cfg(target_os = "linux")]
-    let builder = builder.data_directory(
-        app.path()
-            .app_cache_dir()
-            .map_err(|e| e.to_string())?
-            .join("wc-relay")
-            .join(&context),
-    );
-    let window = builder.build().map_err(|e| e.to_string())?;
-    let destroyed = CancellationToken::new();
-    let closed = destroyed.clone();
-    window.on_window_event(move |event| {
-        if matches!(event, WindowEvent::Destroyed) {
-            closed.cancel();
-        }
-    });
+    let access = RelayAccess::capture(&config, &sk).await?;
     *current = Some(Host {
-        window,
-        wallet: events,
-        relay: RelayLink::Waiting,
-        destroyed,
+        window: RelayWindow::open(&app, &context)?,
         access,
-        scope,
-        checkpoint: None,
+        bridge: Some(RelayBridge::new(events)),
     });
     Ok(())
 }
@@ -217,91 +112,19 @@ pub async fn walletconnect_host_listen(
     channel: Channel<RelayCommand>,
 ) -> Result<(), String> {
     let mut current = hosts.0.lock().await;
-    let host = current
-        .as_mut()
-        .filter(|h| h.window.label() == webview.label())
-        .ok_or("Inactive WalletConnect host")?;
-    host.ensure_active()?;
-    if !matches!(host.relay, RelayLink::Waiting) {
-        return Err("Already registered".into());
-    }
-    host.relay = RelayLink::Connected {
-        channel,
-        init_sent: false,
-    };
-    host.wallet
-        .send(RelayMessage::Ready)
-        .map_err(|e| e.to_string())
+    let (_, bridge) = Host::active(&mut current, Some(webview.label()))?;
+    bridge.listen(channel)
 }
 
 #[tauri::command]
 pub async fn walletconnect_host_message(
     webview: Webview,
     hosts: State<'_, RelayHost>,
-    mut message: RelayMessage,
+    message: RelayMessage,
 ) -> Result<bool, String> {
-    if matches!(message, RelayMessage::Ready) {
-        return Err("Unexpected handshake".into());
-    }
     let mut current = hosts.0.lock().await;
-    let host = current
-        .as_mut()
-        .filter(|h| h.window.label() == webview.label())
-        .ok_or("Inactive WalletConnect host")?;
-    host.ensure_active()?;
-    if !matches!(
-        host.relay,
-        RelayLink::Connected {
-            init_sent: true,
-            ..
-        }
-    ) {
-        return Err("WalletConnect host is not initialized".into());
-    }
-    match &message {
-        RelayMessage::Diagnostic { stage } => {
-            tracing::info!(?stage, "WalletConnect relay stage");
-            return Ok(true);
-        }
-        RelayMessage::Request { .. } => tracing::info!("WalletConnect request reached native IPC"),
-        RelayMessage::InvalidRequest { .. } => {
-            tracing::info!("WalletConnect request failed validation or IPC encoding")
-        }
-        _ => {}
-    }
-    if exceeds_limit(&message)? {
-        if matches!(message, RelayMessage::Request { .. }) {
-            return Ok(false);
-        }
-        return Err("WalletConnect message exceeds size limit".into());
-    }
-    let checkpoint = if let RelayMessage::Approved {
-        session, storage, ..
-    } = &mut message
-    {
-        let topic = session
-            .get("topic")
-            .and_then(Value::as_str)
-            .ok_or("Missing WalletConnect topic")?;
-        if session_checkpoint(storage, topic, now()).is_none() {
-            return Err("Missing WalletConnect session checkpoint".into());
-        }
-        // Storage is skipped when serializing the wallet message above.
-        if exceeds_limit(storage)? {
-            return Err("WalletConnect checkpoint exceeds size limit".into());
-        }
-        Some((topic.to_owned(), std::mem::take(storage)))
-    } else {
-        None
-    };
-    if let RelayMessage::SessionEnded { topic } = &message {
-        host.checkpoint.take_if(|(approved, _)| approved == topic);
-    }
-    host.wallet.send(message).map_err(|e| e.to_string())?;
-    if let Some(checkpoint) = checkpoint {
-        host.checkpoint = Some(checkpoint);
-    }
-    Ok(true)
+    let (_, bridge) = Host::active(&mut current, Some(webview.label()))?;
+    bridge.forward(message)
 }
 
 #[tauri::command]
@@ -314,45 +137,16 @@ pub async fn walletconnect_host_send(
 ) -> Result<(), String> {
     let config = config.lock().await;
     let mut current = hosts.0.lock().await;
-    let host = current
-        .as_mut()
-        .filter(|h| h.window.label() == format!("wc-relay-{context}"))
-        .ok_or("Inactive WalletConnect host")?;
-    host.ensure_active()?;
-    let RelayLink::Connected { channel, init_sent } = &mut host.relay else {
-        return Err("Inactive WalletConnect host".into());
-    };
-    let send = |cmd| channel.send(cmd).map_err(|e| e.to_string());
-    if let RelayCommand::Init { id, project, .. } = command {
-        if *init_sent {
-            return Err("WalletConnect host already initialized".into());
-        }
-        let settings = WalletConnectConfig::enabled(&config)?;
-        if project != settings.project_id() {
-            return Err("WalletConnect project changed".into());
-        }
-        // Keep the revocation lock through the handoff of saved relay keys.
-        sk.lock()
-            .await
-            .with_current_session(&host.access, |session| {
-                if host.scope != persistence::scope(&config, &session.wallet) {
-                    return Err("WalletConnect account or network changed".into());
-                }
-                let (topics, storage) = persistence::restore(session, &host.scope)?;
-                send(RelayCommand::Init {
-                    id,
-                    project,
-                    storage,
-                    topics,
+    let (access, bridge) = Host::active(&mut current, Some(&window::label(&context)))?;
+    bridge
+        .send(command, async |command, channel| {
+            access
+                .dispatch(command, &config, &sk, |cmd| {
+                    channel.send(cmd).map_err(|e| e.to_string())
                 })
-            })?;
-        *init_sent = true;
-        return Ok(());
-    }
-    if !*init_sent {
-        return Err("WalletConnect host is not initialized".into());
-    }
-    dispatch(command, &config, &sk, send).await
+                .await
+        })
+        .await
 }
 
 #[tauri::command]
@@ -361,9 +155,7 @@ pub async fn walletconnect_host_dispose(
     sk: State<'_, SK>,
     context: String,
 ) -> Result<(), String> {
-    hosts
-        .retire(Some(&format!("wc-relay-{context}")), &sk)
-        .await
+    hosts.retire(Some(&window::label(&context)), &sk).await
 }
 
 pub fn install(app: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {

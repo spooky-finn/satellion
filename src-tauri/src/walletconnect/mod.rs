@@ -15,7 +15,7 @@ mod relay_host;
 mod settings;
 
 #[cfg(test)]
-pub(crate) use relay_host::dispatch;
+pub(crate) use relay_host::RelayAccess;
 pub use relay_host::{RelayHost, install};
 pub(crate) use settings::WalletConnectConfig;
 pub use settings::WalletConnectConfigChange;

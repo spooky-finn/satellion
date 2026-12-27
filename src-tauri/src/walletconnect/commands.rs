@@ -45,27 +45,26 @@ pub async fn walletconnect_authorize(
     grant.permissions(&POLICY)?;
 
     let topic = grant.topic.clone();
-    let (access, scope, storage) = hosts.take_checkpoint(&topic).await?;
-    sk.lock().await.with_current_session(&access, |session| {
-        if scope != persistence::scope(&config, &session.wallet) {
-            return Err("WalletConnect account or network changed".into());
-        }
-        let grant = POLICY
-            .live_grant(&storage, grant, now())
-            .ok_or("WalletConnect session expired or permissions changed")?;
-        let address = active_address(session)?;
-        session
-            .walletconnect
-            .authorize(grant.clone(), address, now())?;
-        let mut grants = persistence::active_grants(&config, &session.wallet);
-        grants.push(grant);
-        let saved = SavedConnections::new(grants, storage);
-        if let Err(error) = persistence::save(&mut session.wallet, scope, saved) {
-            session.walletconnect.disconnect(&topic);
-            return Err(error);
-        }
-        Ok(())
-    })
+    let (access, storage) = hosts.take_checkpoint(&topic).await?;
+    access
+        .with_session(&config, &sk, |session, scope| {
+            let grant = POLICY
+                .live_grant(&storage, grant, now())
+                .ok_or("WalletConnect session expired or permissions changed")?;
+            let address = active_address(session)?;
+            session
+                .walletconnect
+                .authorize(grant.clone(), address, now())?;
+            let mut grants = persistence::active_grants(&config, &session.wallet);
+            grants.push(grant);
+            let saved = SavedConnections::new(grants, storage);
+            if let Err(error) = persistence::save(&mut session.wallet, scope.to_owned(), saved) {
+                session.walletconnect.disconnect(&topic);
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
 }
 
 #[specta::specta]

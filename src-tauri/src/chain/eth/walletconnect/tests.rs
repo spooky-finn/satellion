@@ -14,7 +14,7 @@ use super::{
     WalletConnectOutcome, WalletConnectReview, active_address, approval::Approval,
     approval::approve_request, now, request::prepare_request,
 };
-use crate::walletconnect::dispatch;
+use crate::walletconnect::RelayAccess;
 use crate::{
     config::Config,
     eth::{
@@ -811,23 +811,40 @@ async fn sign_in_requires_matching_origin_and_a_live_handle_to_publish() {
         }))
         .unwrap()
     };
-    dispatch(response_command(&verified.handle), config, sk, |_| Ok(()))
+    let relay = RelayAccess::capture(config, sk).await.unwrap();
+    relay
+        .dispatch(response_command(&verified.handle), config, sk, |_| Ok(()))
         .await
         .unwrap();
     assert!(
-        dispatch(response_command("stale"), config, sk, |_| panic!(
-            "stale handle dispatched"
-        ))
-        .await
-        .is_err()
+        relay
+            .dispatch(response_command("stale"), config, sk, |_| panic!(
+                "stale handle dispatched"
+            ))
+            .await
+            .is_err()
+    );
+    let mut changed = config.clone();
+    changed.eth.rpc_url.push_str("/other");
+    assert!(
+        relay
+            .dispatch(
+                response_command(&verified.handle),
+                &changed,
+                sk,
+                |_| panic!("wrong network dispatched")
+            )
+            .await
+            .is_err()
     );
     wallet.revocation.revoke();
     assert!(
-        dispatch(response_command(&verified.handle), config, sk, |_| panic!(
-            "locked session dispatched"
-        ))
-        .await
-        .is_err()
+        relay
+            .dispatch(response_command(&verified.handle), config, sk, |_| panic!(
+                "locked session dispatched"
+            ))
+            .await
+            .is_err()
     );
 }
 
