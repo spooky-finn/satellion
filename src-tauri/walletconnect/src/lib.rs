@@ -8,7 +8,10 @@ mod request;
 mod sessions;
 mod storage;
 
+#[cfg(test)]
+mod tests;
+
 pub use grant::{Peer, Policy, WalletConnectChainGrant, WalletConnectGrant};
-pub use request::WalletConnectRequest;
-pub use sessions::{Claim, Preparation, Sessions};
+pub use request::{Claim, Preparation, WalletConnectRequest};
+pub use sessions::Sessions;
 pub use storage::{SavedConnections, Storage, session_checkpoint};
