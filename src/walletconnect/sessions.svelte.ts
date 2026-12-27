@@ -8,9 +8,9 @@ import {
   type WalletConnectPolicy,
 } from './protocol'
 import type { WalletConnectRelay } from './relay/relay'
+import { connection_timeout_ms } from './relay/relay-lifecycle'
 import type { WalletConnectRequests } from './request-review.svelte'
 
-export const connection_timeout_ms = 45_000
 const max_sessions = 16
 
 interface SessionContext {

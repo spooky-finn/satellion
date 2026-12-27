@@ -108,6 +108,31 @@ test('failed publication retries the same approved response and releases the nex
   assert.equal(vm.result, undefined)
 })
 
+test('redelivery joins a retry in flight and records publication only once', async t => {
+  const { vite } = await load_walletconnect_vm(t)
+  const { WalletConnectResponses } = await vite.ssrLoadModule('/src/walletconnect/responses.ts')
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const delivery = Promise.withResolvers()
+  const send = t.mock.fn(() => delivery.promise)
+  send.mock.mockImplementationOnce(async () => { throw new Error('offline') })
+  const relay = { session: () => ({}), respondSessionRequest: send }
+  const cache = new WalletConnectResponses({ address, error: '', is_current_relay: () => true })
+  const request = {
+    event: { topic, id: 1 }, expires_at: Math.floor(Date.now() / 1000) + 60,
+    handle: 'review', fingerprint: 'original',
+  }
+  const run = t.mock.fn(async () => {})
+  await cache.send_result(relay, request, hash, { run, failure: 'receipt failed' })
+  t.mock.timers.tick(1000)
+  assert.equal(send.mock.callCount(), 2)
+  const duplicate = cache.retry(topic, 1, request.fingerprint)
+  delivery.resolve()
+  assert.equal(await duplicate, true)
+  t.mock.timers.tick(30_000)
+  assert.equal(send.mock.callCount(), 2)
+  assert.equal(run.mock.callCount(), 1)
+})
+
 test('reused IDs cannot replace the approved answer or repeat its publication receipt', async t => {
   const { relay, receive, prepared, approvals, responses, published } = await submitted(t)
   relay.online = true

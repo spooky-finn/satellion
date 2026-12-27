@@ -295,20 +295,20 @@ test('WalletKit restores only live granted sessions, their keys and related Core
 })
 
 test('unlock rejects SDK permissions beyond the saved mainnet grant even on a matching topic', async t => {
-  const { vm, commands } = await load_walletconnect_vm(t)
+  let namespaces
+  const { vm, commands } = await load_walletconnect_vm(t, () => ({
+    ready: Promise.resolve(),
+    session: () => ({ ...session, namespaces }),
+    async close() {},
+  }))
   commands.walletconnectSettings = async () => ({ status: 'ok', data: settings })
-  for (const namespaces of [
+  for (namespaces of [
     ...broader_networks,
     {},
     { eip155: { ...mainnet, accounts: [`eip155:1:0x${'02'.repeat(20)}`] } },
     { eip155: { ...mainnet, methods: ['personal_sign', 'eth_sendTransaction'] } },
     { eip155: { ...mainnet, events: ['chainChanged'] } },
   ]) {
-    vm.make_relay = () => ({
-      ready: Promise.resolve(),
-      session: () => ({ ...session, namespaces }),
-      async close() {},
-    })
     await vm.activate(address)
     assert.equal(vm.error, '')
     assert.deepEqual(vm.sessions, [])
@@ -317,18 +317,17 @@ test('unlock rejects SDK permissions beyond the saved mainnet grant even on a ma
 })
 
 test('unlock restores saved dApps and manual disconnect revokes the grant first', async t => {
-  const { vm, commands } = await load_walletconnect_vm(t)
   const steps = []
+  const { vm, commands } = await load_walletconnect_vm(t, () => ({
+    ready: Promise.resolve(),
+    session: id => id === topic ? session : undefined,
+    disconnect: async id => steps.push(['disconnect', id]),
+  }))
   commands.walletconnectSettings = async () => ({ status: 'ok', data: settings })
   commands.walletconnectDisconnect = async removed => {
     steps.push(['revoke', removed])
     return { status: 'ok' }
   }
-  vm.make_relay = () => ({
-    ready: Promise.resolve(),
-    session: id => id === topic ? session : undefined,
-    disconnect: async id => steps.push(['disconnect', id]),
-  })
   await vm.activate(address)
   assert.equal(vm.sessions.length, 1)
   const [app] = vm.sessions
@@ -344,7 +343,7 @@ test('unlock restores saved dApps and manual disconnect revokes the grant first'
 })
 
 test('a stalled Verify key fetch retires the old relay before restoring and retrying', async t => {
-  const { vm, commands } = await load_walletconnect_vm(t)
+  const { vm, commands } = await load_walletconnect_vm(t, make_relay)
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
   const encoded = obj => Buffer.from(JSON.stringify(obj)).toString('base64url')
   const body = encoded({ alg: 'ES256', typ: 'JWT' }) + '.' + encoded({
@@ -364,7 +363,7 @@ test('a stalled Verify key fetch retires the old relay before restoring and retr
   commands.walletconnectSettings = async () => ({ status: 'ok', data: {
     ...settings, saved: [{ ...grant, topic: saved_topic }],
   } })
-  vm.make_relay = (_, handlers) => {
+  function make_relay(_, handlers) {
     const first = ++contexts === 1
     const core = new Core({
       projectId: 'fixture', customStoragePrefix: crypto.randomUUID(), logger: 'silent', telemetryEnabled: false,
@@ -426,27 +425,55 @@ test('JSON IPC preserves bigint and literal tagged-looking values', () => {
 })
 
 test('Tor transition blocks pairing and requires successful teardown before saving', async t => {
-  const { vm } = await load_walletconnect_vm(t)
   const paused = Promise.withResolvers()
   const closes = []
+  const open = t.mock.fn(() => ({
+    ready: Promise.resolve(),
+    session: () => session,
+    async close(notify) {
+      closes.push(notify)
+      if (closes.length === 1) await paused.promise
+    },
+  }))
+  const { vm, commands } = await load_walletconnect_vm(t, open)
+  commands.walletconnectSettings = async () => ({ status: 'ok', data: settings })
+  await vm.show(address)
   let saves = 0
   const save = async () => { saves++ }
-  vm.client = { close(notify) { closes.push(notify); return paused.promise } }
   const saving = vm.while_relay_offline(save)
-  vm.open = true
-  vm.settings = { project_id: 'fixture' }
-  vm.uri = uri
-  const open = t.mock.fn()
-  vm.make_relay = open
-  await vm.connect()
-  assert.equal(open.mock.callCount(), 0)
+  await vm.show(address)
+  assert.equal(vm.open, false)
+  assert.equal(open.mock.callCount(), 1)
   assert.equal(saves, 0)
   paused.reject(new Error('destroy failed'))
   await assert.rejects(saving, /destroy failed/)
   assert.equal(saves, 0)
-  vm.retiring.close = async notify => { closes.push(notify) }
   await vm.while_relay_offline(save)
   assert.equal(saves, 1)
+  assert.deepEqual(closes, [false, false])
+})
+
+test('startup releases a previously failed host even if its replacement cannot open', async t => {
+  const closes = []
+  let opened = false
+  const { vm, commands } = await load_walletconnect_vm(t, () => {
+    if (opened) throw new Error('host unavailable')
+    opened = true
+    return {
+      ready: Promise.resolve(),
+      session: () => session,
+      async close(notify) {
+        closes.push(notify)
+        if (closes.length === 1) throw new Error('destroy failed')
+      },
+    }
+  })
+  commands.walletconnectSettings = async () => ({ status: 'ok', data: settings })
+  await vm.activate(address)
+  await assert.rejects(vm.reset(false), /destroy failed/)
+  await vm.activate(address)
+  assert.match(vm.error, /Could not load/)
+  await vm.reset(false)
   assert.deepEqual(closes, [false, false])
 })
 
