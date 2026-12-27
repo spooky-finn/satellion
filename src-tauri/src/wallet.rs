@@ -1,6 +1,7 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use shush_rs::SecretBox;
+use walletconnect_core::SavedConnections;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
@@ -32,6 +33,7 @@ pub struct Wallet {
     pub last_used_chain: BlockChain,
     pub birth_date: Option<u64>,
     pub version: u16,
+    pub(crate) walletconnect: BTreeMap<String, SavedConnections>,
 
     pub btc: btc::BitcoinWallet,
     pub eth: eth::EthereumWallet,
@@ -55,6 +57,7 @@ impl Wallet {
             last_used_chain: BlockChain::Bitcoin,
             birth_date,
             version: 1,
+            walletconnect: BTreeMap::new(),
             btc: btc::BitcoinWallet::new(config.clone(), Arc::clone(&secret)),
             eth: eth::EthereumWallet::new(config.clone(), secret),
             keeper: WalletKeeper::default(),

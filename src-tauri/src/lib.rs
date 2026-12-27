@@ -9,7 +9,6 @@ pub mod event_emitter;
 pub mod mnemonic;
 mod native_approval;
 pub mod persistence;
-pub mod relay_host;
 pub mod repository;
 pub mod schema;
 pub mod session;
@@ -17,5 +16,6 @@ pub mod system;
 pub mod utils;
 pub mod wallet;
 pub mod wallet_keeper;
+pub mod walletconnect;
 
 use chain::{btc, eth};

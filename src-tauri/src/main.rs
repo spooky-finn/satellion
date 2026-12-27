@@ -8,11 +8,11 @@ use satellion_lib::{
     config::Config,
     db,
     event_emitter::EventEmitter,
-    relay_host,
     repository::TxRepository,
     session::{SessionKeeper, SessionRevocation},
     system, utils,
     wallet_keeper::WalletKeeper,
+    walletconnect,
 };
 use tauri::Manager;
 use tokio::sync::Mutex;
@@ -34,7 +34,7 @@ pub async fn main() {
     let tx_builder = eth::TxBuilder::new(eth_batch_provider);
     let price_feed = eth::PriceFeed::new(eth_provider.clone());
 
-    relay_host::install(tauri::Builder::default())
+    walletconnect::install(tauri::Builder::default())
         .plugin(tauri_plugin_opener::init())
         .manage(db.clone())
         .manage(tx_repository)

@@ -53,6 +53,7 @@ fn relay_webview_can_only_use_its_message_bridge() {
         "walletconnect_prepare",
         "walletconnect_reject",
         "walletconnect_approve",
+        "walletconnect_publication",
         "walletconnect_host_open",
         "walletconnect_host_send",
         "walletconnect_host_dispose",

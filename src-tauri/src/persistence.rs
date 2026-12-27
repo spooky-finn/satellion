@@ -1,10 +1,12 @@
-use std::{fs, io, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
+use walletconnect_core::SavedConnections;
 
 use crate::{
     config::{Config, constants::BlockChain},
     encryptor::{self, Envelope},
+    system::{fs::atomic_write, paths},
     wallet::{Wallet, WalletSecret},
     wallet_keeper::WalletKeeper,
 };
@@ -23,6 +25,8 @@ pub struct WalletEntity {
     pub last_used_chain: u16,
     pub birth_date: Option<u64>,
     pub version: u16,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    walletconnect: BTreeMap<String, SavedConnections>,
 }
 
 impl WalletEntity {
@@ -45,6 +49,7 @@ impl WalletEntity {
             birth_date: self.birth_date,
             config,
             version: self.version,
+            walletconnect: self.walletconnect,
         })
     }
 
@@ -59,37 +64,48 @@ impl WalletEntity {
             last_used_chain: u16::from(wallet.last_used_chain),
             birth_date: wallet.birth_date,
             version: wallet.version,
+            walletconnect: wallet.walletconnect.clone(),
         }
     }
 }
 
-pub struct WalletRepository;
+const EXTENSION: &str = "satellion";
+
+#[derive(Clone)]
+pub struct WalletRepository {
+    directory: PathBuf,
+}
+
+impl Default for WalletRepository {
+    fn default() -> Self {
+        Self {
+            directory: paths::wallets_dir(),
+        }
+    }
+}
 
 impl WalletRepository {
-    pub fn ls(&self) -> Result<Vec<String>, io::Error> {
-        FsRepository.ls()
-    }
-
     pub fn load(
         &self,
         config: Config,
         wallet_name: &str,
         passphrase: &str,
     ) -> Result<Wallet, String> {
-        let data = FsRepository
+        let data = self
             .get(wallet_name)
-            .map_err(|e| format!("fail to load wallet from dist: {}", e))?;
+            .map_err(|e| format!("Could not load wallet from disk: {}", e))?;
         let decrypted_json = encryptor::decrypt(&data, passphrase.as_bytes())?;
         let w = serde_json::from_slice::<WalletEntity>(&decrypted_json)
             .map_err(|e| format!("fail to parse json wallet into struct {}", e))?;
-        w.to_model(config, passphrase)
+        let mut wallet = w.to_model(config, passphrase)?;
+        wallet.keeper.repository = self.clone();
+        Ok(wallet)
     }
 
     pub fn save(&self, wallet: &Wallet) -> Result<(), String> {
         let persisted_wallet = WalletEntity::from_model(wallet);
-        let wallet_name = wallet.name.clone();
         let json = serde_json::to_string(&persisted_wallet)
-            .map_err(|e| format!("fait to serialize persisted_wallet {}", e))?;
+            .map_err(|e| format!("Could not serialize wallet: {}", e))?;
         let ciphertext = wallet.btc.with_secret(|secret| {
             encryptor::encrypt(
                 json.as_bytes(),
@@ -97,8 +113,7 @@ impl WalletRepository {
                 wallet.version,
             )
         })?;
-        FsRepository
-            .insert(&wallet_name, ciphertext)
+        self.insert(&wallet.name, ciphertext)
             .map_err(|e| format!("fail to save wallet on disk {}", e))?;
         Ok(())
     }
@@ -110,10 +125,10 @@ impl WalletRepository {
         }
 
         let old_name = wallet.name.clone();
-        let old_sanitized = FsRepository.sanitize_filename(&old_name);
-        let new_sanitized = FsRepository.sanitize_filename(&new_name);
+        let old_sanitized = self.sanitize_filename(&old_name);
+        let new_sanitized = self.sanitize_filename(&new_name);
 
-        if old_sanitized != new_sanitized && FsRepository.get_file_path(&new_name).exists() {
+        if old_sanitized != new_sanitized && self.get_file_path(&new_name).exists() {
             return Err(format!("A wallet named '{}' already exists", new_name));
         }
 
@@ -121,28 +136,17 @@ impl WalletRepository {
         self.save(wallet)?;
 
         if old_sanitized != new_sanitized {
-            FsRepository.delete(&old_name).map_err(|e| e.to_string())?;
+            self.delete(&old_name).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
-    pub fn delete(&self, wallet_name: &str) -> Result<(), io::Error> {
-        FsRepository.delete(wallet_name)
-    }
-}
-
-struct FsRepository;
-
-const EXTENSION: &str = "satellion";
-
-impl FsRepository {
-    fn ls(&self) -> io::Result<Vec<String>> {
-        let wallets_dir = Config::wallets_dir();
+    pub fn ls(&self) -> io::Result<Vec<String>> {
         let mut wallet_names = Vec::new();
-        for entry in fs::read_dir(wallets_dir)? {
+        for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
             let path = entry.path();
-            // Only process .json files
+
             if path.extension().and_then(|s| s.to_str()) != Some(EXTENSION) {
                 continue;
             }
@@ -158,43 +162,28 @@ impl FsRepository {
     }
 
     fn insert(&self, wallet_name: &str, data: Envelope) -> io::Result<()> {
-        let content = serde_json::to_string(&data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(self.get_file_path(wallet_name), content)?;
-        Ok(())
+        let content =
+            serde_json::to_vec(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        atomic_write(&self.get_file_path(wallet_name), &content)
     }
 
     fn get(&self, wallet_name: &str) -> io::Result<Envelope> {
-        self.assert_exists(wallet_name)?;
         let content = fs::read_to_string(self.get_file_path(wallet_name))?;
         let data = serde_json::from_str::<Envelope>(&content)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(data)
     }
 
-    fn delete(&self, wallet_name: &str) -> io::Result<()> {
-        self.assert_exists(wallet_name)?;
-        fs::remove_file(self.get_file_path(wallet_name))?;
-        Ok(())
-    }
-
-    fn assert_exists(&self, wname: &str) -> io::Result<bool> {
-        let exists = self.get_file_path(wname).exists();
-        if !exists {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Wallet with name '{}' not found", wname),
-            ));
-        }
-        Ok(true)
+    pub fn delete(&self, wallet_name: &str) -> io::Result<()> {
+        fs::remove_file(self.get_file_path(wallet_name))
     }
 
     /// Get the file path for a wallet with the given name
     fn get_file_path(&self, wallet_name: &str) -> PathBuf {
-        let mut path = Config::wallets_dir();
-        let filename = format!("{}.{EXTENSION}", self.sanitize_filename(wallet_name));
-        path.push(filename);
-        path
+        self.directory.join(format!(
+            "{}.{EXTENSION}",
+            self.sanitize_filename(wallet_name)
+        ))
     }
 
     /// Sanitize wallet name for use in filename
@@ -215,49 +204,35 @@ impl FsRepository {
 
 #[cfg(test)]
 mod tests {
-    use crate::wallet::WalletSecret;
-
     use super::*;
 
     #[test]
-    fn test_serialication() {
-        let repository = WalletRepository;
-        let name = "Wallet 1".to_string();
-        let passphrase = "1111";
-        let config = Config::new();
-
-        let secret = WalletSecret::new("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".to_string(), passphrase.to_string());
-        let btc = crate::chain::btc::BitcoinWallet::new(config.clone(), Arc::clone(&secret));
-        let eth = crate::chain::eth::EthereumWallet::new(config.clone(), secret);
-
-        let persisted_wallet = WalletEntity {
-            name: name.clone(),
-            mnemonic: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".to_string(),
-            birth_date: None,
-            last_used_chain: 1,
-            chain_set: ChainSet {
-                bitcoin: (&btc).into(),
-                ethereum: (&eth).into(),
-            },
-            version: 1,
-        };
-
-        let wallet = persisted_wallet
-            .to_model(config.clone(), passphrase)
-            .unwrap();
-        repository.save(&wallet).unwrap();
-
-        let listed = repository.ls().unwrap();
-        assert!(listed.contains(&FsRepository.sanitize_filename(&name)));
-
-        let saved_wallet = repository
-            .load(config.clone(), &name, &passphrase)
-            .expect("fail to load wallet");
-        assert_eq!(
-            wallet.btc.with_secret(|secret| secret.mnemonic.clone()),
-            saved_wallet
-                .btc
-                .with_secret(|secret| secret.mnemonic.clone())
+    fn replacing_an_encrypted_wallet_preserves_the_secret_and_latest_state() {
+        let directory =
+            std::env::temp_dir().join(format!("satellion-wallet-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&directory).unwrap();
+        let repository = WalletRepository { directory };
+        let config = Config::default();
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let mut wallet = Wallet::new(
+            config.clone(),
+            "Wallet 1".into(),
+            mnemonic.into(),
+            "1111".into(),
+            None,
         )
+        .unwrap();
+        repository.save(&wallet).unwrap();
+        wallet.birth_date = Some(42);
+        repository.save(&wallet).unwrap();
+        assert_eq!(repository.ls().unwrap(), ["Wallet_1"]);
+        let loaded = repository.load(config, &wallet.name, "1111").unwrap();
+        assert_eq!(loaded.birth_date, Some(42));
+        loaded
+            .btc
+            .with_secret(|secret| assert_eq!(secret.mnemonic, mnemonic));
+        repository.delete(&wallet.name).unwrap();
+        // Fails if replacement left a temporary file behind.
+        fs::remove_dir(repository.directory).unwrap();
     }
 }

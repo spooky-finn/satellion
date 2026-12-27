@@ -13,13 +13,13 @@ use crate::{
     eth::{
         self, PriceFeed,
         constants::{BTC_USD_PRICE_FEED, ETH_USD_PRICE_FEED},
-        walletconnect::{WalletConnectConfig, WalletConnectConfigChange},
     },
     mnemonic,
     repository::{TxQuery, TxRecord, TxRepository},
     session::{SK, Session, SessionRevocation},
     system::biometric,
     wallet_keeper::{CreationFlow, WalletKeeper},
+    walletconnect::{RelayHost, WalletConnectConfig, WalletConnectConfigChange},
 };
 
 #[specta]
@@ -377,7 +377,7 @@ pub async fn get_config_schema() -> Result<String, String> {
 #[tracing::instrument(name = "set_config", skip_all, err)]
 pub async fn set_config(
     input: Config,
-    relay: tauri::State<'_, crate::relay_host::RelayHost>,
+    relay: tauri::State<'_, RelayHost>,
     config: tauri::State<'_, Mutex<Config>>,
     sk: tauri::State<'_, SK>,
 ) -> Result<WalletConnectConfigChange, String> {

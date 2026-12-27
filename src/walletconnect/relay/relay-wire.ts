@@ -1,6 +1,6 @@
 import type { IWalletKit, WalletKitTypes } from '@reown/walletkit'
 
-type Args<M extends keyof IWalletKit> = IWalletKit[M] extends (
+export type Args<M extends keyof IWalletKit> = IWalletKit[M] extends (
   arg: infer A,
 ) => unknown
   ? A
@@ -24,8 +24,20 @@ export type RelaySession = Pick<
   peer: { metadata: Pick<FullSession['peer']['metadata'], 'name' | 'url'> }
 }
 
+/** Provided by the isolated entry point, never by an IPC caller. */
+export interface RelayProfile {
+  readonly description: string
+  accepts(namespaces: RelaySession['namespaces']): boolean
+}
+
 export type Operation =
-  | { type: 'init'; project: string }
+  | {
+      type: 'init'
+      project: string
+      // Only Rust supplies these on the native-to-SDK hop.
+      storage?: Record<string, unknown>
+      topics?: string[]
+    }
   | { type: 'pair'; args: Args<'pair'> }
   | { type: 'approve'; args: Args<'approveSession'> }
   | { type: 'reject'; args: Args<'rejectSession'> }
@@ -40,15 +52,33 @@ export type Operation =
   | { type: 'notify' }
 
 export type RelayCommand = Operation & { id: number }
-export type RelayMessage =
-  | { type: 'ready' }
+export type RelayStage =
+  | 'relay_message'
+  | 'verify_started'
+  | 'verify_finished'
+  | 'sdk_request'
+
+export type RelayReply =
   | { type: 'ok' | 'error' | 'changed_request'; id: number }
-  | { type: 'approved'; id: number; session: RelaySession }
+  | { type: 'started'; id: number; sessions: RelaySession[] }
+  | {
+      type: 'approved'
+      id: number
+      session: RelaySession
+      // Rust consumes the checkpoint; the main WebView gets only the summary.
+      storage?: Record<string, unknown>
+    }
+
+export type RelayEvent =
+  | { type: 'diagnostic'; stage: RelayStage }
   | { type: 'proposal'; event: WalletKitTypes.SessionProposal }
   | { type: 'request'; event: WalletKitTypes.SessionRequest; expiry: number }
   | { type: 'invalid_request'; topic: string; id: number; expiry: number }
   | { type: 'session_ended'; topic: string }
   | { type: 'proposal_expired'; id: number }
+
+export type RelayMessage = { type: 'ready' } | RelayReply | RelayEvent
+export type PostMessage = (message: RelayMessage) => Promise<boolean>
 
 export interface Transport {
   open(receive: (message: RelayMessage) => void): Promise<void>
@@ -87,7 +117,7 @@ function verify(v: unknown) {
   )
 }
 
-export function valid_session(s: RelaySession) {
+export function valid_session(s: unknown): s is RelaySession {
   return (
     object(s) &&
     topic(s.topic) &&
@@ -214,7 +244,7 @@ export function decode_params(v: unknown, depth = 0): unknown {
 export async function forward_request(
   event: WalletKitTypes.SessionRequest,
   expiry: number,
-  post: (message: RelayMessage) => Promise<boolean>,
+  post: PostMessage,
 ) {
   if (
     !topic(event.topic) ||

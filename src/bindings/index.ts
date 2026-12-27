@@ -238,11 +238,7 @@ rpc_url: string; anvil: boolean;
 /**
  * Leave empty to use Satellion's built-in WalletConnect project.
  */
-walletconnect_project_id: string;
-/**
- * Connect to Sepolia and Base Sepolia for WalletConnect testing.
- */
-walletconnect_testnets: boolean }
+walletconnect_project_id: string }
 export type EthereumUnlock = { accounts: EthereumAccountSummary[]; active_account: EthereumActiveAccountView }
 export type ListTransactionsRequest = { chain: BlockChain; account_index: number; limit: number | null }
 export type OutPointRef = { tx_id: string; vout: number }

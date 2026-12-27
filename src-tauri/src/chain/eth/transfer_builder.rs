@@ -583,9 +583,9 @@ mod tests {
     use alloy_provider::{PendingTransactionBuilder, ext::AnvilApi};
 
     use super::*;
-    use crate::eth::{
-        config::EthereumConfig,
-        constants::{ETH, USDT},
+    use crate::{
+        eth::constants::{ETH, USDT},
+        system::paths,
     };
 
     alloy::sol!(
@@ -655,6 +655,7 @@ mod tests {
         let sender = alice.address();
         let recipient = Address::repeat_byte(0xab);
         let contract = token.address.to_checksum(None);
+
         builder
             .create_transfer(TransferPayload {
                 token,
@@ -665,7 +666,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let (_, original) = builder.review_pending().unwrap();
+        let (meta, original) = builder.review_pending().unwrap();
+
+        assert_eq!(meta.sender, sender);
+        assert_eq!(meta.recipient, recipient);
         let mut lines = original.lines();
         assert_eq!(lines.next(), Some("Send: 1.234567 tokens"));
         assert_eq!(
@@ -673,6 +677,10 @@ mod tests {
             format!("To: {}", recipient.to_checksum(None))
         );
         assert_eq!(lines.next().unwrap(), format!("Token contract: {contract}"));
+        assert_eq!(
+            lines.last().unwrap(),
+            format!("From: {}", sender.to_checksum(None))
+        );
         let different = transferCall {
             _to: Address::repeat_byte(0xcd),
             _value: U256::from(7654321),
@@ -701,9 +709,7 @@ mod tests {
     async fn test_context(alice_eth: &str, alice_tokens: &str) -> TestContext {
         let provider = ProviderBuilder::new()
             .connect_anvil_with_wallet_and_config(|anvil| {
-                anvil
-                    .path(EthereumConfig::default().anvil_bin())
-                    .chain_id(ETH_CHAIN_ID)
+                anvil.path(paths::anvil_bin()).chain_id(ETH_CHAIN_ID)
             })
             .unwrap()
             .erased();

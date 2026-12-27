@@ -93,7 +93,8 @@ export class SettingsVM {
     }
 
     if (!input.tor.enabled && res.data !== 'unchanged') {
-      await this.wallet.walletconnect.reset(res.data === 'reset_and_notify')
+      await this.wallet.walletconnect.reset(false)
+      void this.wallet.walletconnect.activate(this.wallet.eth.address)
     }
     this.restart_hint = true
   }

@@ -1,26 +1,16 @@
-import {
-  commands,
-  type WalletConnectOutcome,
-  type WalletConnectRequest,
-  type WalletConnectReview,
-} from '../../../bindings/eth'
-import { unwrap_result } from '../../../lib/handle_err'
-import {
-  chain_number,
-  type ConnectedApp,
-  type Proposal,
-  type Request,
-  type RequestEvent,
-  request_payload,
-  verified_peer,
-} from './protocol'
-import type { WalletConnectRelay } from './relay'
-import { request_fingerprint } from './relay-wire.ts'
-import { type ResponseContext, WalletConnectResponses } from './responses'
+import type {
+  WalletConnectOutcome,
+  WalletConnectRequest,
+  WalletConnectReview,
+} from '../bindings/walletconnect'
+import type { OutcomeContext, WalletConnectIntegration } from './integration'
+import type { ConnectedApp, Proposal, Request, RequestEvent } from './protocol'
+import type { WalletConnectRelay } from './relay/relay'
+import { request_fingerprint } from './relay/relay-wire.ts'
+import { expired, rejected, WalletConnectResponses } from './responses'
 
-interface RequestContext extends ResponseContext {
+interface RequestContext extends OutcomeContext {
   open: boolean
-  readonly sessions: ConnectedApp[]
   readonly proposal: Proposal | undefined
 }
 
@@ -57,31 +47,15 @@ const approval_failed = {
   code: -32000,
   message: 'Wallet could not complete the request',
 }
-const rejected = { code: 4001, message: 'User rejected the request' }
-const expired = { code: -32000, message: 'The dApp request expired.' }
+
+function preparation_error(error: unknown) {
+  return error instanceof Error
+    ? error.message
+    : 'The request could not be prepared.'
+}
 
 function same_request(event: RequestEvent, current?: RequestEvent) {
   return current?.id === event.id && current.topic === event.topic
-}
-
-function session_peer(
-  app: ConnectedApp,
-  event: RequestEvent,
-  metadata: { name: string; url: string },
-) {
-  const request_peer = verified_peer(event.verifyContext, metadata)
-  if (
-    app.verified &&
-    request_peer.verified &&
-    app.origin !== request_peer.origin
-  )
-    throw new Error('The verified dApp domain changed.')
-
-  return {
-    name: app.name,
-    origin: app.origin,
-    verified: app.verified && request_peer.verified,
-  }
 }
 
 /** Reviews one request at a time and hands its final answer to the relay queue. */
@@ -89,7 +63,10 @@ export class WalletConnectRequests {
   private pending = $state.raw<PendingRequest>()
   private readonly responses: WalletConnectResponses
 
-  constructor(private readonly wallet: RequestContext) {
+  constructor(
+    private readonly wallet: RequestContext,
+    private readonly integration: WalletConnectIntegration,
+  ) {
     this.responses = new WalletConnectResponses(wallet)
   }
 
@@ -98,7 +75,10 @@ export class WalletConnectRequests {
   }
 
   get review() {
-    return this.pending?.phase === 'settling' ? undefined : this.pending
+    const request = this.pending
+    if (!request || request.phase === 'settling') return undefined
+    const { chain, peer, review, event } = request
+    return { chain, peer, review, method: event.params.request.method }
   }
 
   get busy() {
@@ -107,17 +87,22 @@ export class WalletConnectRequests {
     )
   }
 
+  private session(topic: string) {
+    return this.wallet.sessions.find(app => app.topic === topic)
+  }
+
   reject_invalid(
     client: WalletConnectRelay,
     topic: string,
     id: number,
     expiry: number,
   ) {
+    this.show_rejection(client, topic, invalid_params.message)
     return this.responses.send_error(
       client,
       { topic, id },
       invalid_params,
-      expiry,
+      Math.min(expiry, this.session(topic)?.expires_at ?? 0),
     )
   }
 
@@ -128,75 +113,82 @@ export class WalletConnectRequests {
   ) {
     if (same_request(event, this.pending?.event)) return
 
-    const app = this.wallet.sessions.find(
-      session => session.topic === event.topic,
-    )
+    const app = this.session(event.topic)
     const sdk_session = client.session(event.topic)
-    const chain = chain_number(event.params.chainId)
-    const method = event.params.request.method
-    if (
-      !app ||
-      !sdk_session ||
-      !app.chains.some(
-        grant => grant.id === chain && grant.methods.includes(method),
-      )
-    ) {
-      await this.responses.send_error(client, event, outside_grant, expiry)
+    // An SDK session extension cannot extend the permission the user granted.
+    const deadline = Math.min(expiry, app?.expires_at ?? 0)
+    if (!app || !sdk_session || !app.allows(event)) {
+      this.show_rejection(client, event.topic, outside_grant.message)
+      await this.responses.send_error(client, event, outside_grant, deadline)
       return
     }
 
-    let preparing: PendingRequest | undefined
+    let request: Request
+    let payload: WalletConnectRequest
+    let fingerprint: string
     try {
-      const peer = session_peer(app, event, sdk_session.peer.metadata)
-      const request = { event, peer, chain }
+      const peer = app.request_peer(event, sdk_session.peer.metadata)
+      request = { event, peer, chain: app.chain }
       const handle = crypto.randomUUID().replaceAll('-', '')
-      const payload = request_payload(
+      payload = this.integration.payload(
         request,
         sdk_session.expiry,
-        expiry,
+        deadline,
         handle,
       )
-      const fingerprint = await request_fingerprint(event)
-      if (
-        !this.wallet.is_current_relay(client) ||
-        !this.wallet.sessions.includes(app)
-      )
-        return
-      // A redelivery gets the cached answer and never opens a second approval.
+      fingerprint = await request_fingerprint(event)
+      if (!this.session_current(client, app)) return
+      // Redelivery belongs to the response cache, never to native approval.
       if (await this.responses.retry(event.topic, event.id, fingerprint)) return
-      // Another request or a disconnect can arrive while the cached reply is pending.
-      if (
-        !this.wallet.is_current_relay(client) ||
-        !this.wallet.sessions.includes(app) ||
-        same_request(event, this.pending?.event)
-      )
-        return
-      if (this.pending || this.wallet.proposal) {
-        await this.responses.send_error(client, event, review_busy, expiry)
-        return
-      }
-
-      preparing = this.start_review(client, request, payload, fingerprint)
-      await this.prepare_native(client, preparing, payload)
     } catch (error) {
-      if (
-        !this.wallet.is_current_relay(client) ||
-        (preparing && this.pending !== preparing)
-      )
-        return
-      if (preparing) this.settle_request(preparing)
-      this.wallet.error =
-        error instanceof Error
-          ? error.message
-          : 'The request could not be prepared.'
-      await this.responses.send_error(client, event, prepare_failed, expiry)
-      if (preparing) this.finish_request(client, preparing.handle)
+      if (!this.session_current(client, app)) return
+      this.show_rejection(client, event.topic, preparation_error(error))
+      return this.responses.send_error(client, event, prepare_failed, deadline)
+    }
+
+    // Both hashing and cache lookup yield. Claim the review slot synchronously.
+    if (
+      !this.session_current(client, app) ||
+      same_request(event, this.pending?.event)
+    )
+      return
+    if (this.pending || this.wallet.proposal)
+      return this.responses.send_error(client, event, review_busy, deadline)
+
+    const preparing = this.start_review(client, request, payload, fingerprint)
+    await this.prepare_native(client, preparing, payload)
+  }
+
+  private session_current(client: WalletConnectRelay, app: ConnectedApp) {
+    return (
+      this.wallet.is_current_relay(client) && this.wallet.sessions.includes(app)
+    )
+  }
+
+  private show_rejection(
+    client: WalletConnectRelay,
+    topic: string,
+    message: string,
+  ) {
+    if (
+      this.wallet.is_current_relay(client) &&
+      !this.pending &&
+      !this.wallet.proposal &&
+      (this.session(topic)?.expires_at ?? 0) * 1000 > Date.now()
+    ) {
+      this.wallet.error = message
+      this.wallet.open = true
     }
   }
 
   async decide(client: WalletConnectRelay, approved: boolean) {
-    const request = this.review
-    if (!request || request.phase === 'approving') return
+    const request = this.pending
+    if (
+      !request ||
+      request.phase === 'settling' ||
+      request.phase === 'approving'
+    )
+      return
     if (approved && request.phase !== 'ready') return
     if (approved && request.expires_at * 1000 <= Date.now()) {
       await this.expire_request(client, request.handle)
@@ -207,7 +199,7 @@ export class WalletConnectRequests {
     try {
       if (!approved) {
         this.settle_request(request)
-        await this.reject_native(request.handle)
+        await this.integration.reject(request.handle)
         await this.responses.send_error(
           client,
           request.event,
@@ -248,6 +240,7 @@ export class WalletConnectRequests {
       ),
     }
     this.wallet.error = ''
+    this.integration.outcomes.clear_result()
     this.pending = preparing
     this.wallet.open = true
     return preparing
@@ -258,13 +251,27 @@ export class WalletConnectRequests {
     preparing: PendingRequest,
     payload: WalletConnectRequest,
   ) {
-    const review = await commands
-      .walletconnectPrepare(payload)
-      .then(unwrap_result)
-
-    if (this.wallet.is_current_relay(client) && this.pending === preparing)
+    try {
+      const review = await this.integration.prepare(payload)
+      if (!this.wallet.is_current_relay(client) || this.pending !== preparing) {
+        // Cancellation can reach Rust before preparation finishes.
+        await this.integration.reject(preparing.handle)
+        return
+      }
       this.pending = { ...preparing, phase: 'ready', review }
-    else await this.reject_native(preparing.handle)
+    } catch (error) {
+      if (!this.wallet.is_current_relay(client) || this.pending !== preparing)
+        return
+      this.settle_request(preparing)
+      this.wallet.error = preparation_error(error)
+      await this.responses.send_error(
+        client,
+        preparing.event,
+        prepare_failed,
+        preparing.expires_at,
+      )
+      this.finish_request(client, preparing.handle)
+    }
   }
 
   private clear_request() {
@@ -293,7 +300,7 @@ export class WalletConnectRequests {
 
     this.settle_request(request, true)
     this.wallet.error = expired.message
-    await this.reject_native(handle)
+    await this.integration.reject(handle)
     // Approval owns response delivery once it starts, including after expiry.
     if (request.phase === 'approving') return
 
@@ -305,31 +312,38 @@ export class WalletConnectRequests {
     client: WalletConnectRelay,
     request: PendingRequest & { review: WalletConnectReview },
   ) {
-    const address = this.wallet.address
+    const address = this.wallet.address.toLowerCase()
     this.pending = { ...request, phase: 'approving' }
-    const outcome = await this.approve_in_wallet(client, request)
+    const outcome = await this.approve_in_wallet(client, request, address)
     if (
       !this.wallet.is_current_relay(client) ||
-      address !== this.wallet.address ||
-      !this.wallet.sessions.some(
-        session => session.topic === request.event.topic,
-      )
+      address !== this.wallet.address.toLowerCase() ||
+      !this.session(request.event.topic)
     )
       return
 
     this.settle_request(request)
     this.wallet.error = ''
-    await this.send_outcome(client, request, outcome)
+    await this.integration.outcomes.send(
+      this.wallet,
+      this.responses,
+      client,
+      request,
+      outcome,
+    )
   }
 
   private async approve_in_wallet(
     client: WalletConnectRelay,
     request: PendingRequest,
+    address: string,
   ): Promise<WalletConnectOutcome> {
     try {
-      return await commands
-        .walletconnectApprove(request.handle)
-        .then(unwrap_result)
+      return await this.integration.approve(
+        request.handle,
+        address,
+        request.chain,
+      )
     } catch (error) {
       const current = this.pending
       if (
@@ -349,27 +363,6 @@ export class WalletConnectRequests {
     }
   }
 
-  private send_outcome(
-    client: WalletConnectRelay,
-    request: PendingRequest,
-    outcome: WalletConnectOutcome,
-  ) {
-    const { event, expires_at } = request
-    switch (outcome.kind) {
-      case 'rejected':
-        return this.responses.send_error(client, event, rejected, expires_at)
-      case 'expired':
-        this.wallet.error = expired.message
-        return this.responses.send_error(client, event, expired)
-      case 'signature':
-        return this.responses.send_result(client, request, outcome.signature)
-    }
-  }
-
-  private async reject_native(handle: string) {
-    await commands.walletconnectReject(handle).catch(() => {})
-  }
-
   disconnect(topic: string) {
     this.responses.clear(topic)
     const request = this.pending
@@ -381,5 +374,6 @@ export class WalletConnectRequests {
   reset() {
     this.responses.clear()
     this.clear_request()
+    this.integration.outcomes.clear_result()
   }
 }

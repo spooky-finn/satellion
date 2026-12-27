@@ -1,10 +1,11 @@
 <script lang="ts">
-  import type { WalletConnectVM } from '../view_model/walletconnect.svelte'
+  import Copyable from '../../components/Copyable.svelte'
+  import type { WalletConnectVM } from '../walletconnect.vm.svelte'
 
   let { vm }: { vm: WalletConnectVM } = $props()
 
   const busy = $derived(vm.busy || vm.busy_approving)
-  const pairing_disabled = $derived(busy || vm.waiting)
+  const pairing_disabled = $derived(busy || vm.waiting || vm.restoring)
 
   function connect(event: SubmitEvent) {
     event.preventDefault()
@@ -15,6 +16,13 @@
 {#if vm.settings?.disabled_reason}
   <p class="notice">{vm.settings.disabled_reason}</p>
 {:else if vm.settings}
+  {#if vm.result}
+    <div class="soft-card row between" role="status">
+      <strong>Transaction submitted</strong>
+      <Copyable value={vm.result.hash} label="Copy transaction hash" />
+    </div>
+  {/if}
+
   <form class="stack compact" onsubmit={connect}>
     <label class="field">
       WalletConnect link from the dApp QR code
@@ -31,7 +39,9 @@
     </label>
     <div class="row between">
       <p role="status">
-        {#if vm.waiting}
+        {#if vm.restoring}
+          Restoring connections…
+        {:else if vm.waiting}
           Waiting for dApp…
         {:else if vm.busy}
           Connecting…
@@ -58,9 +68,7 @@
             <div class="app-description">
               <strong>{app.name}</strong>
               <div>{app.origin}</div>
-              <div class="muted">
-                {app.chains.map(({ id }) => vm.chain_name(id)).join(', ')}
-              </div>
+              <div class="muted">{vm.network}</div>
             </div>
             <button
               type="button"

@@ -1,6 +1,7 @@
-use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use tauri::{AppHandle, Manager};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::Mutex;
+
+use crate::system::dialog::confirm_warning;
 
 static ACTIVE_PROMPT: Mutex<()> = Mutex::const_new(());
 const LINES_PER_PAGE: usize = 12;
@@ -67,42 +68,9 @@ pub async fn confirm(
         } else {
             format!("Satellion · {title} ({}/{total})", index + 1)
         };
-        let (reply, answer) = oneshot::channel();
-        let window = window.clone();
-        let description = page.join("\n");
-        // rfd 0.17.2 passes this text as a printf format string on GTK 3.
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "netbsd",
-            target_os = "openbsd"
-        ))]
-        let description = description.replace('%', "%%");
-        let accept_label = if last { accept } else { "Next" }.to_owned();
-        app.run_on_main_thread(move || {
-            let response = AsyncMessageDialog::new()
-                .set_title(heading)
-                .set_description(description)
-                .set_parent(&window)
-                .set_level(MessageLevel::Warning)
-                .set_buttons(MessageButtons::OkCancelCustom(
-                    accept_label.clone(),
-                    "Cancel".into(),
-                ))
-                .show();
-            tauri::async_runtime::spawn(async move {
-                let approved = match response.await {
-                    MessageDialogResult::Ok => true,
-                    MessageDialogResult::Custom(label) => label == accept_label,
-                    _ => false,
-                };
-                let _ = reply.send(approved);
-            });
-        })
-        .map_err(|_| "Could not open the native wallet confirmation")?;
+        let button = if last { accept } else { "Next" };
         // Keep the prompt reserved until it closes, even if the OS locks meanwhile.
-        if !answer.await.unwrap_or(false) {
+        if !confirm_warning(&window, heading, page.join("\n"), button).await? {
             return Ok(false);
         }
     }

@@ -6,7 +6,7 @@ use alloy::{
 use alloy_provider::{DynProvider, Provider, ProviderBuilder};
 use tauri::Url;
 
-use crate::{config::Config, eth::config::EthereumConfig};
+use crate::{config::Config, eth::config::EthereumConfig, system::paths};
 
 pub(super) async fn broadcast_signed(
     provider: &DynProvider,
@@ -24,9 +24,28 @@ pub(super) async fn broadcast_signed(
     Ok(expected)
 }
 
+pub(super) async fn checked_http_provider(url: &str, chain: u32) -> Result<DynProvider, String> {
+    let url = Url::parse(url).map_err(|_| "Invalid Ethereum RPC URL")?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|_| "Could not start the Ethereum RPC client")?;
+    let provider = RootProvider::new(RpcClient::new_http_with_client(client, url)).erased();
+    let actual_chain = provider
+        .get_chain_id()
+        .await
+        .map_err(|_| "Could not verify the network of the Ethereum RPC")?;
+    if actual_chain != u64::from(chain) {
+        return Err(format!(
+            "Ethereum RPC reports chain {actual_chain}; expected {chain}"
+        ));
+    }
+    Ok(provider)
+}
+
 pub fn select_provider(config: Config) -> DynProvider {
     if config.eth.anvil {
-        new_provider_anvil(config.eth)
+        new_provider_anvil()
     } else if config.tor.enabled {
         new_provider_tor(config.eth, &config.tor.socks5_proxy)
     } else {
@@ -57,9 +76,9 @@ pub fn new_provider_batched(provider: DynProvider) -> DynProvider {
 }
 
 /// May panic if anvil is not installed
-pub fn new_provider_anvil(config: EthereumConfig) -> DynProvider {
+pub fn new_provider_anvil() -> DynProvider {
     let rpc_url = "https://reth-ethereum.ithaca.xyz/rpc";
     ProviderBuilder::new()
-        .connect_anvil_with_config(|anvil| anvil.fork(rpc_url).path(config.anvil_bin()))
+        .connect_anvil_with_config(|anvil| anvil.fork(rpc_url).path(paths::anvil_bin()))
         .erased()
 }

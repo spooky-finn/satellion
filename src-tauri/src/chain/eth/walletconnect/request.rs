@@ -1,84 +1,89 @@
 use alloy::primitives::{Address, B256, Bytes};
-use serde::Deserialize;
 use serde_json::Value;
-use specta::Type;
 use tokio::sync::Mutex;
+use walletconnect_core::{Preparation, WalletConnectRequest};
 
 use super::{
-    WalletConnectConfig, WalletConnectReview, active_address, now, state::Preparation, typed_data,
+    WalletConnectConfig, WalletConnectReview, active_address, now, policy::MAINNET_ID,
+    transactions::PreparedTransaction, typed_data,
 };
-use crate::{config::Config, session::SK};
-
-pub(super) const METHODS: &[&str] = &["personal_sign", "eth_signTypedData_v4"];
-
-const MAX_REQUEST_BYTES: usize = 128 * 1024;
-const MAX_REQUEST_LIFETIME: u32 = 7 * 24 * 60 * 60;
-
-#[derive(Deserialize, Type)]
-pub struct WalletConnectRequest {
-    pub(super) topic: String,
-    pub(super) id: String,
-    pub(super) handle: String,
-    pub(super) chain: u32,
-    pub(super) method: String,
-    pub(super) verified_origin: Option<String>,
-    params_json: String,
-    pub(super) expires_at: u32,
-}
-
-impl WalletConnectRequest {
-    fn validate(&self, now: u32) -> Result<(), String> {
-        if self.expires_at <= now
-            || self.expires_at.saturating_sub(now) > MAX_REQUEST_LIFETIME
-            || self.id.parse::<u64>().is_err()
-            || self.handle.len() != 32
-            || !self.handle.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || self.params_json.len() > MAX_REQUEST_BYTES
-        {
-            return Err("Invalid or expired WalletConnect request".into());
-        }
-        Ok(())
-    }
-}
+use crate::{config::Config, db::Pool, session::SK, system::clock};
 
 pub(super) enum Action {
+    Transaction(Box<PreparedTransaction>),
     Message(Bytes),
     TypedData(B256),
+    SwitchChain(u32),
 }
 
-pub(super) struct PreparedRequest {
+/// Kept together in Rust so approval never reconstructs an action from UI fields.
+pub(crate) struct PreparedRequest {
     pub(super) action: Action,
     pub(super) review: WalletConnectReview,
 }
 
-pub(super) async fn prepare_request(
+pub(crate) async fn prepare_request(
     request: &WalletConnectRequest,
     config: &Mutex<Config>,
     sk: &SK,
+    db: &Pool,
 ) -> Result<WalletConnectReview, String> {
+    let (url, preparation, access) = {
+        let config = config.lock().await;
+        let settings = WalletConnectConfig::enabled(&config)?;
+        let url = settings.rpc_url(request.chain)?.to_owned();
+        let mut sk = sk.lock().await;
+        let session = sk.unexpired_session()?;
+        let access = session.access().clone();
+        let address = active_address(session)?;
+        let preparation = session
+            .walletconnect
+            .begin_request(request, address, now())?;
+        (url, preparation, access)
+    };
+
+    let prepared = tokio::select! {
+        biased;
+        _ = access.cancelled() => Err("The wallet locked during request preparation".into()),
+        _ = preparation.cancelled.cancelled() => return Err("WalletConnect request was cancelled during preparation".into()),
+        _ = tokio::time::sleep(clock::until_unix_seconds(preparation.expires_at)) => Err("The WalletConnect request expired".into()),
+        result = prepare_action(request, &url, &preparation, db) => result,
+    };
     let config = config.lock().await;
     let settings = WalletConnectConfig::enabled(&config)?;
-    settings.rpc_url(request.chain)?;
-    let mut keeper = sk.lock().await;
-    let session = keeper.unexpired_session()?;
-    let address = active_address(session)?;
-    request.validate(now())?;
-    let preparation = session
-        .walletconnect
-        .begin_request(request, address, now())?;
-    let prepared = prepare_action(request, &preparation);
-    session.walletconnect.finish_request(&preparation, prepared)
+    let mut sk = sk.lock().await;
+    let prepared = if settings.rpc_url(request.chain)? != url || preparation.expires_at <= now() {
+        Err("The WalletConnect request expired or its network changed".into())
+    } else {
+        prepared
+    };
+    let state = &mut sk.unexpired_session()?.walletconnect;
+    state.finish_request(&preparation, prepared, |action| action.review.clone())
 }
 
-fn prepare_action(
+async fn prepare_action(
     request: &WalletConnectRequest,
-    preparation: &Preparation,
+    url: &str,
+    preparation: &Preparation<Address>,
+    db: &Pool,
 ) -> Result<PreparedRequest, String> {
     let address = preparation.address;
     let params: Vec<Value> = serde_json::from_str(&request.params_json)
         .map_err(|_| "Invalid WalletConnect parameters")?;
     let mut review = WalletConnectReview::default();
     let action = match (request.method.as_str(), &params[..]) {
+        ("eth_sendTransaction", [transaction]) => {
+            let payment = PreparedTransaction::prepare(
+                transaction,
+                url,
+                request.chain,
+                address,
+                db,
+                &mut review,
+            )
+            .await?;
+            Action::Transaction(Box::new(payment))
+        }
         ("personal_sign", [message, from]) => {
             check_signer(from, address)?;
             let message: Bytes = message
@@ -102,6 +107,18 @@ fn prepare_action(
                 request.chain,
                 &mut review,
             )?)
+        }
+        ("wallet_switchEthereumChain", [params]) => {
+            let id = params
+                .get("chainId")
+                .and_then(Value::as_str)
+                .and_then(|id| id.strip_prefix("0x"))
+                .and_then(|id| u32::from_str_radix(id, 16).ok())
+                .filter(|id| *id == MAINNET_ID)
+                .ok_or("WalletConnect supports only Ethereum mainnet")?;
+            review.title = "Switch network".into();
+            review.switch_chain = Some(id);
+            Action::SwitchChain(id)
         }
         _ => return Err("Unsupported WalletConnect request or parameters".into()),
     };

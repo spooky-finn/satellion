@@ -9,16 +9,9 @@ pub enum CreationFlow {
     Generation,
 }
 
+#[derive(Default)]
 pub struct WalletKeeper {
     pub repository: persistence::WalletRepository,
-}
-
-impl Default for WalletKeeper {
-    fn default() -> Self {
-        Self {
-            repository: persistence::WalletRepository,
-        }
-    }
 }
 
 impl WalletKeeper {

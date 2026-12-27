@@ -52,6 +52,7 @@ commands.allow = [
   "walletconnect_prepare",
   "walletconnect_reject",
   "walletconnect_approve",
+  "walletconnect_publication",
   "walletconnect_host_open",
   "walletconnect_host_send",
   "walletconnect_host_dispose",

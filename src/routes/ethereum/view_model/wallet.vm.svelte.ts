@@ -1,4 +1,3 @@
-import { handle_err } from '../../../lib/handle_err'
 import type { EthereumUnlock } from '../../../bindings'
 import {
   commands,
@@ -6,7 +5,7 @@ import {
   type WalletBalance,
 } from '../../../bindings/eth'
 import { AccountSelectorVM } from '../../../components/account_selector'
-import { unwrap_result } from '../../../lib/handle_err'
+import { handle_err, unwrap_result } from '../../../lib/handle_err'
 import { notifier } from '../../../lib/notifier'
 import { Loader } from '../../../view_model/loader.svelte'
 import { TransferVM } from './transfer.vm.svelte'
@@ -17,15 +16,14 @@ export class EthereumWalletVM {
   readonly balance = new Loader<WalletBalance>()
   readonly transfer = new TransferVM()
   readonly account_selector = new AccountSelectorVM(this.chain, async _ => {
-    this.on_account_changed()
-    this.address = ''
+    this.set_active_account('')
     this.balance.reset()
     this.balance_error = ''
     this.transfer.reset()
     await this.load_active_account()
   })
 
-  constructor(private readonly on_account_changed: () => void) {}
+  constructor(private readonly on_account_changed: (address: string) => void) {}
 
   init(unlock: EthereumUnlock) {
     this.account_selector.init(unlock.accounts, unlock.active_account.index)
@@ -103,7 +101,9 @@ export class EthereumWalletVM {
   }
 
   private set_active_account(address: string) {
+    if (this.address === address) return
     this.address = address
+    this.on_account_changed(address)
   }
 
   async removeTokenFromBalance(address: string) {

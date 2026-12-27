@@ -1,14 +1,27 @@
 <script lang="ts">
-  import Copyable from '../../../components/Copyable.svelte'
-  import Modal from '../../../components/Modal.svelte'
-  import type { WalletConnectVM } from '../view_model/walletconnect.svelte'
+  import type { Component } from 'svelte'
+  import type { WalletConnectReview } from '../../bindings/walletconnect'
+  import Copyable from '../../components/Copyable.svelte'
+  import Modal from '../../components/Modal.svelte'
+  import type { WalletConnectVM } from '../walletconnect.vm.svelte'
   import WalletConnectOverview from './WalletConnectOverview.svelte'
-  import WalletConnectReview from './WalletConnectReview.svelte'
 
-  let { vm }: { vm: WalletConnectVM } = $props()
+  let {
+    vm,
+    Review,
+  }: {
+    vm: WalletConnectVM
+    Review: Component<{
+      review: WalletConnectReview
+      method: string
+      chain: number
+      chain_name: (chain: number) => string
+    }>
+  } = $props()
 
   const request = $derived(vm.request)
   const proposal = $derived(vm.proposal)
+  const grant = $derived(proposal?.chains[0])
   const peer = $derived(request?.peer ?? proposal?.peer)
   const busy = $derived(vm.busy || vm.busy_approving)
   const review_busy = $derived(request ? vm.busy_approving : vm.busy)
@@ -37,6 +50,19 @@
     <p role="alert" class="error">{vm.error}</p>
   {/if}
 
+  {#if vm.uncertain_broadcasts.length}
+    <section class="soft-card stack compact">
+      <strong>Unconfirmed broadcasts</strong>
+      <p>Check these transactions before approving a retry.</p>
+      {#each vm.uncertain_broadcasts as { chain, hash } (`${chain}:${hash}`)}
+        <div class="row">
+          <span>{vm.chain_name(chain)}</span>
+          <Copyable value={hash} label="Copy unconfirmed transaction hash" />
+        </div>
+      {/each}
+    </section>
+  {/if}
+
   {#if peer}
     <div class="peer soft-card stack compact">
       <strong>{peer.name}</strong>
@@ -58,8 +84,9 @@
 
   {#if request}
     {#if request.review}
-      <WalletConnectReview
+      <Review
         review={request.review}
+        method={request.method}
         chain={request.chain}
         chain_name={id => vm.chain_name(id)}
       />
@@ -69,35 +96,24 @@
     {#if vm.busy_approving}
       <p role="status">Processing request…</p>
     {/if}
-  {:else if proposal}
-    <section class="stack compact">
-      <h3>Permissions by network</h3>
-      <dl class="stack compact">
-        {#each proposal.chains as grant (grant.id)}
-          <div class="soft-card stack compact">
-            <dt><strong>{vm.chain_name(grant.id)}</strong></dt>
-            <dd>
-              {#if grant.methods.length}
-                <ul class="method-list">
-                  {#each grant.methods as method (method)}
-                    <li><code>{method}</code></li>
-                  {/each}
-                </ul>
-              {:else}
-                <span class="muted">No request methods</span>
-              {/if}
-              {#if grant.events.length}
-                <span class="muted">Events</span>
-                <ul class="method-list">
-                  {#each grant.events as event (event)}
-                    <li><code>{event}</code></li>
-                  {/each}
-                </ul>
-              {/if}
-            </dd>
-          </div>
+  {:else if grant}
+    <section class="soft-card stack compact">
+      <h3>{vm.network} permissions</h3>
+      <ul class="method-list">
+        {#each grant.methods as method (method)}
+          <li><code>{method}</code></li>
+        {:else}
+          <li class="muted">No request methods</li>
         {/each}
-      </dl>
+      </ul>
+      {#if grant.events.length}
+        <span class="muted">Events</span>
+        <ul class="method-list">
+          {#each grant.events as event (event)}
+            <li><code>{event}</code></li>
+          {/each}
+        </ul>
+      {/if}
     </section>
     {#if vm.busy}
       <p role="status">Processing connection…</p>

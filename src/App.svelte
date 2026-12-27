@@ -1,21 +1,22 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
   import { isTauri } from '@tauri-apps/api/core'
   import { listen } from '@tauri-apps/api/event'
-  import { theme } from './lib/theme.svelte'
-  import { root_store } from './view_model/root.svelte'
-  import { route } from './lib/routes'
-  import { router } from './lib/router.svelte'
-  import { handle_err } from './lib/handle_err'
-  import UnlockWallet from './routes/UnlockWallet.svelte'
-  import CreateWallet from './routes/CreateWallet.svelte'
-  import Settings from './routes/Settings.svelte'
-  import BitcoinWallet from './routes/bitcoin/view/Main.svelte'
-  import EthereumWallet from './routes/ethereum/view/Main.svelte'
-  import WalletConnect from './routes/ethereum/view/WalletConnect.svelte'
+  import { onMount } from 'svelte'
+  import Navbar from './components/Navbar.svelte'
   import Notifications from './components/Notifications.svelte'
   import ThemeSwitcher from './components/ThemeSwitcher.svelte'
-  import Navbar from './components/Navbar.svelte'
+  import { handle_err } from './lib/handle_err'
+  import { router } from './lib/router.svelte'
+  import { route } from './lib/routes'
+  import { theme } from './lib/theme.svelte'
+  import BitcoinWallet from './routes/bitcoin/view/Main.svelte'
+  import CreateWallet from './routes/CreateWallet.svelte'
+  import EthereumWallet from './routes/ethereum/view/Main.svelte'
+  import WalletConnectReview from './routes/ethereum/walletconnect/WalletConnectReview.svelte'
+  import Settings from './routes/Settings.svelte'
+  import UnlockWallet from './routes/UnlockWallet.svelte'
+  import { root_store } from './view_model/root.svelte'
+  import WalletConnect from './walletconnect/view/WalletConnect.svelte'
 
   const desktop = isTauri()
   const authenticated = $derived(
@@ -104,6 +105,9 @@
   {/if}
 </div>
 {#if desktop && authenticated}
-  <WalletConnect vm={root_store.wallet.walletconnect} />
+  <WalletConnect
+    vm={root_store.wallet.walletconnect}
+    Review={WalletConnectReview}
+  />
 {/if}
 <Notifications />

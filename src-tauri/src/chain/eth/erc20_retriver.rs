@@ -137,12 +137,12 @@ mod tests {
     #[tokio::test]
     async fn test_get_token_info() {
         let retriver = Erc20Retriever::new(select_provider(get_config()));
-        let result = retriver.token_info(USDC.address).await;
-        if result.is_ok() {
-            let token = result.unwrap();
-            assert_eq!(token.address, USDC.address);
-            assert!(!token.symbol.is_empty());
-            assert!(token.decimals > 0);
-        }
+        let token = retriver
+            .token_info(USDC.address)
+            .await
+            .expect("Failed to fetch USDC metadata");
+        assert_eq!(token.address, USDC.address);
+        assert!(!token.symbol.is_empty());
+        assert!(token.decimals > 0);
     }
 }

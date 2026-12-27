@@ -8,9 +8,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    eth::walletconnect::WalletConnectState,
     event_emitter::{EventEmitter, EventEmitterTrait},
     wallet::Wallet,
+    walletconnect::{WalletConnectState, new_state},
 };
 
 pub struct Session {
@@ -97,7 +97,7 @@ impl Session {
             wallet,
             activated_at: Utc::now(),
             inactivity_timeout,
-            walletconnect: WalletConnectState::default(),
+            walletconnect: new_state(),
             access: SessionAccess::default(),
         }
     }
@@ -183,7 +183,7 @@ impl SessionKeeper {
 
     pub(crate) fn clear_walletconnect(&mut self) {
         if let Some(session) = &mut self.session {
-            session.walletconnect = WalletConnectState::default();
+            session.walletconnect = new_state();
         }
     }
 
@@ -267,35 +267,30 @@ impl SessionKeeper {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex as StdMutex;
-
     use tokio::time::{Duration, sleep};
 
     use super::*;
     use crate::config::Config;
 
     const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-    static SECRETBOX_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+    static SECRETBOX_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
     fn new_wallet() -> Wallet {
-        let name = "test_wallet";
-        let config = Config::new();
-        let wallet = Wallet::new(
-            config,
-            name.to_string(),
+        Wallet::new(
+            Config::default(),
+            "test_wallet".to_string(),
             MNEMONIC.to_string(),
             "333".to_string(),
             None,
         )
-        .expect("Failed to create test wallet");
-        wallet
+        .expect("Failed to create test wallet")
     }
 
     const MONITOR_INTERVAL: Duration = Duration::from_millis(10);
 
     #[tokio::test]
     async fn signing_requires_the_original_session_after_replacement() {
-        let _guard = SECRETBOX_TEST_LOCK.lock().unwrap();
+        let _guard = SECRETBOX_TEST_LOCK.lock().await;
         let sk = SessionKeeper::new(None, None);
         let mut keeper = sk.lock().await;
         let timeout = Duration::from_secs(120);
@@ -316,7 +311,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_store_get() {
-        let _guard = SECRETBOX_TEST_LOCK.lock().unwrap();
+        let _guard = SECRETBOX_TEST_LOCK.lock().await;
         let sk = SessionKeeper::new(None, Some(MONITOR_INTERVAL));
 
         let wallet = new_wallet();

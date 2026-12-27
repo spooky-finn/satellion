@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -18,9 +16,6 @@ pub struct EthereumConfig {
     /// Leave empty to use Satellion's built-in WalletConnect project.
     #[schemars(title = "WalletConnect Project ID")]
     pub walletconnect_project_id: String,
-    /// Connect to Sepolia and Base Sepolia for WalletConnect testing.
-    #[schemars(title = "WalletConnect Testnets")]
-    pub walletconnect_testnets: bool,
 }
 
 impl EthereumConfig {
@@ -32,13 +27,6 @@ impl EthereumConfig {
             project_id
         }
     }
-
-    pub fn anvil_bin(&self) -> PathBuf {
-        let home = std::env::var("HOME").expect("env HOME is not set");
-        let mut path = PathBuf::from(home);
-        path.push(".foundry/bin/anvil");
-        path
-    }
 }
 
 impl Default for EthereumConfig {
@@ -47,7 +35,6 @@ impl Default for EthereumConfig {
             rpc_url: "https://ethereum-rpc.publicnode.com".to_string(),
             anvil: false,
             walletconnect_project_id: String::new(),
-            walletconnect_testnets: false,
         }
     }
 }

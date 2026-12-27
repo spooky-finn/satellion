@@ -48,6 +48,9 @@ importers:
       '@types/node':
         specifier: ^24.0.0
         version: 24.19.2
+      '@walletconnect/utils':
+        specifier: ^2.25.0
+        version: 2.25.0(typescript@6.0.2)
       husky:
         specifier: ^9.1.7
         version: 9.1.7

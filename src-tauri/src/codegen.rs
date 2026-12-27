@@ -1,6 +1,6 @@
 use crate::{
     chain::{btc, eth},
-    commands,
+    commands, walletconnect,
 };
 
 pub fn handlers() -> tauri_specta::Builder {
@@ -69,14 +69,21 @@ pub fn handlers() -> tauri_specta::Builder {
                 eth::commands::track_token,
                 eth::commands::untrack_token,
                 eth::commands::anvil_set_initial_balances,
-                eth::walletconnect::walletconnect_settings,
-                eth::walletconnect::walletconnect_authorize,
-                eth::walletconnect::walletconnect_disconnect,
-                eth::walletconnect::walletconnect_prepare,
-                eth::walletconnect::walletconnect_reject,
-                eth::walletconnect::walletconnect_approve,
             ])
-            .export(lang, "../src/bindings/eth.ts")
+            .export(lang.clone(), "../src/bindings/eth.ts")
+            .expect("Failed to export Ethereum bindings");
+
+        tauri_specta::Builder::<tauri::Wry>::new()
+            .commands(tauri_specta::collect_commands![
+                walletconnect::commands::walletconnect_settings,
+                walletconnect::commands::walletconnect_authorize,
+                walletconnect::commands::walletconnect_disconnect,
+                walletconnect::commands::walletconnect_prepare,
+                walletconnect::commands::walletconnect_reject,
+                walletconnect::commands::walletconnect_approve,
+                walletconnect::commands::walletconnect_publication,
+            ])
+            .export(lang, "../src/bindings/walletconnect.ts")
             .expect("Failed to export TypeScript bindings");
     }
 
@@ -126,11 +133,12 @@ pub fn handlers() -> tauri_specta::Builder {
         eth::commands::track_token,
         eth::commands::untrack_token,
         eth::commands::anvil_set_initial_balances,
-        eth::walletconnect::walletconnect_settings,
-        eth::walletconnect::walletconnect_authorize,
-        eth::walletconnect::walletconnect_disconnect,
-        eth::walletconnect::walletconnect_prepare,
-        eth::walletconnect::walletconnect_reject,
-        eth::walletconnect::walletconnect_approve,
+        walletconnect::commands::walletconnect_settings,
+        walletconnect::commands::walletconnect_authorize,
+        walletconnect::commands::walletconnect_disconnect,
+        walletconnect::commands::walletconnect_prepare,
+        walletconnect::commands::walletconnect_reject,
+        walletconnect::commands::walletconnect_approve,
+        walletconnect::commands::walletconnect_publication,
     ])
 }
