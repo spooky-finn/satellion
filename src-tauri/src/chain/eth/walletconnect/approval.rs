@@ -19,7 +19,7 @@ use crate::{
     eth::submission::{SubmissionError, SubmissionQueue},
     native_approval,
     session::{SK, SessionAccess},
-    system::clock,
+    sys::clock,
 };
 
 #[derive(Debug, PartialEq, Eq, Serialize, Type)]

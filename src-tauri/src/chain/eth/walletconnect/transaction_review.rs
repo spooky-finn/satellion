@@ -144,7 +144,7 @@ mod tests {
     use alloy_provider::ext::AnvilApi;
 
     use super::*;
-    use crate::system::paths;
+    use crate::sys::paths;
 
     #[tokio::test]
     async fn denies_native_transfer_to_pending_deployment() {

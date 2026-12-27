@@ -17,7 +17,7 @@ use crate::{
     mnemonic,
     repository::{TxQuery, TxRecord, TxRepository},
     session::{SK, Session, SessionRevocation},
-    system::biometric,
+    sys::biometric,
     wallet_keeper::{CreationFlow, WalletKeeper},
     walletconnect::{RelayHost, WalletConnectConfig, WalletConnectConfigChange},
 };

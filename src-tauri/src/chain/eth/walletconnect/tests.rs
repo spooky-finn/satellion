@@ -22,7 +22,7 @@ use crate::{
         provider::checked_http_provider, transfer_builder::TransferPayload,
     },
     session::{SK, Session, SessionKeeper, SessionRevocation},
-    system::{clock, paths},
+    sys::{clock, paths},
     wallet::Wallet,
 };
 use walletconnect_core::{WalletConnectGrant, WalletConnectRequest, relay::RelayCommand};

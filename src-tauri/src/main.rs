@@ -10,7 +10,7 @@ use satellion_lib::{
     event_emitter::EventEmitter,
     repository::TxRepository,
     session::{SessionKeeper, SessionRevocation},
-    system, utils,
+    sys, utils,
     wallet_keeper::WalletKeeper,
     walletconnect,
 };
@@ -26,7 +26,7 @@ pub async fn main() {
     let tx_repository = TxRepository::new(db.clone());
     let wallet_keeper = WalletKeeper::default();
     let config = Config::new();
-    let tor = system::tor::start_blocking(&config.tor);
+    let tor = sys::tor::start_blocking(&config.tor);
 
     let eth_provider = eth::select_provider(config.clone());
     let eth_batch_provider = eth::new_provider_batched(eth_provider.clone());
@@ -58,7 +58,7 @@ pub async fn main() {
             app.manage(revocation.clone());
 
             let app_handle = app.handle();
-            system::session_monitor::init(app_handle, sk, revocation, event_emitter.into());
+            sys::session_monitor::init(app_handle, sk, revocation, event_emitter.into());
 
             #[cfg(debug_assertions)]
             if enable_devtools() {

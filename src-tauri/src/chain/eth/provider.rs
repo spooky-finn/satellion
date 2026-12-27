@@ -6,7 +6,7 @@ use alloy::{
 use alloy_provider::{DynProvider, Provider, ProviderBuilder};
 use tauri::Url;
 
-use crate::{config::Config, eth::config::EthereumConfig, system::paths};
+use crate::{config::Config, eth::config::EthereumConfig, sys::paths};
 
 pub(super) async fn broadcast_signed(
     provider: &DynProvider,

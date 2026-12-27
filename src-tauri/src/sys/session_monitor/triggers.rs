@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 use crate::{
     event_emitter::{EventEmitter, EventEmitterTrait},
     session::{SessionKeeper, SessionRevocation},
-    system::session_monitor,
+    sys::session_monitor,
 };
 
 pub fn init_session_triggers(

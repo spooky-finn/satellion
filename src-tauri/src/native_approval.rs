@@ -1,7 +1,7 @@
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
 
-use crate::system::dialog::confirm_warning;
+use crate::sys::dialog::confirm_warning;
 
 static ACTIVE_PROMPT: Mutex<()> = Mutex::const_new(());
 const LINES_PER_PAGE: usize = 12;

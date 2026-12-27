@@ -6,7 +6,7 @@ use walletconnect_core::Sessions;
 
 use crate::{
     eth::walletconnect::{POLICY, PreparedRequest},
-    system::clock,
+    sys::clock,
 };
 
 pub(crate) mod commands;

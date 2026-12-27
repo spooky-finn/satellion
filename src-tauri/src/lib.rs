@@ -12,7 +12,7 @@ pub mod persistence;
 pub mod repository;
 pub mod schema;
 pub mod session;
-pub mod system;
+pub mod sys;
 pub mod utils;
 pub mod wallet;
 pub mod wallet_keeper;

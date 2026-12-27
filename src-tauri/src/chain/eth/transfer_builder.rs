@@ -585,7 +585,7 @@ mod tests {
     use super::*;
     use crate::{
         eth::constants::{ETH, USDT},
-        system::paths,
+        sys::paths,
     };
 
     alloy::sol!(

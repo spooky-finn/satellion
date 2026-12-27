@@ -243,7 +243,7 @@ mod tests {
     use alloy_provider::ext::AnvilApi;
 
     use super::*;
-    use crate::system::paths;
+    use crate::sys::paths;
 
     #[test]
     fn rejects_sender_chain_and_calldata_mismatches() {

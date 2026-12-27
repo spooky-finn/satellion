@@ -1,7 +1,7 @@
 use std::{fs, io, path::Path};
 
 use super::Config;
-use crate::system::paths;
+use crate::sys::paths;
 
 impl Config {
     pub fn new() -> Self {

@@ -7,7 +7,7 @@ use super::{
     WalletConnectConfig, WalletConnectReview, active_address, now, policy::MAINNET_ID,
     transactions::PreparedTransaction, typed_data,
 };
-use crate::{config::Config, db::Pool, session::SK, system::clock};
+use crate::{config::Config, db::Pool, session::SK, sys::clock};
 
 pub(super) enum Action {
     Transaction(Box<PreparedTransaction>),

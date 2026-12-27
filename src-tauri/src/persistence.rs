@@ -6,7 +6,7 @@ use walletconnect_core::SavedConnections;
 use crate::{
     config::{Config, constants::BlockChain},
     encryptor::{self, Envelope},
-    system::{fs::atomic_write, paths},
+    sys::{fs::atomic_write, paths},
     wallet::{Wallet, WalletSecret},
     wallet_keeper::WalletKeeper,
 };

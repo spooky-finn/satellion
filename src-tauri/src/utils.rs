@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-pub use crate::system::clock::unix_seconds as now;
+pub use crate::sys::clock::unix_seconds as now;
 
 /// Throttler that only allows action every `interval`.
 pub struct Throttler {
@@ -64,7 +64,7 @@ pub mod tracing {
         {
             use tracing_appender::rolling::{RollingFileAppender, Rotation};
 
-            let app = crate::system::paths::logs_dir();
+            let app = crate::sys::paths::logs_dir();
             std::fs::create_dir_all(&app).expect("failed to create logs directory");
             let file_appender = RollingFileAppender::new(Rotation::NEVER, app, "satellion.log");
 

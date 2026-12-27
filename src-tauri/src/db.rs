@@ -1,7 +1,7 @@
 use diesel::{prelude::*, r2d2::ConnectionManager};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
-use crate::system::paths;
+use crate::sys::paths;
 
 // Nice mapping of Diesel to Rust types:
 // https://kotiri.com/2018/01/31/postgresql-diesel-rust-types.html
