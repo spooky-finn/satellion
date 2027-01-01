@@ -17,7 +17,7 @@ use super::{
 use crate::eth::constants::USDT;
 
 // USDT0's Ethereum OFT Adapter and its LayerZero endpoint ID for HyperEVM.
-const ETHEREUM_ADAPTER: Address = address!("6c96de32cea08842dcc4058c14d3aaad7fa41dee");
+pub(super) const ETHEREUM_ADAPTER: Address = address!("6c96de32cea08842dcc4058c14d3aaad7fa41dee");
 const HYPEREVM_EID: u32 = 30367;
 
 sol! {

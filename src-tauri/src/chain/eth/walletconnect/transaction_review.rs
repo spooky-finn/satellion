@@ -13,6 +13,7 @@ use super::{
     policy::MAINNET_ID,
     relay_bridge, usdt0,
 };
+use crate::eth::{constants::USDT, erc20_retriver::new_contract_api};
 
 sol! {
     function approve(address spender, uint256 value);
@@ -25,6 +26,11 @@ sol! {
 pub(super) enum TransactionPolicy {
     NativeTransfer,
     Decoded,
+    Allowance {
+        token: Address,
+        spender: Address,
+        current: U256,
+    },
     /// Relay calldata does not describe settlement. Show origin-chain events
     /// only.
     Simulate,
@@ -60,8 +66,8 @@ pub(super) async fn review_transaction(
         return Ok(TransactionPolicy::Usdt0Bridge);
     }
     if token_info(chain, target).is_some() {
-        review_known_token_call(review, chain, target, input, value)?;
-        return Ok(TransactionPolicy::Decoded);
+        return review_known_token_call(provider, address, review, chain, target, input, value)
+            .await;
     }
 
     if !input.is_empty() {
@@ -103,22 +109,73 @@ pub(super) fn decode_canonical<C: SolCall>(input: &[u8]) -> Option<C> {
     (call.abi_encode() == input).then_some(call)
 }
 
-fn review_known_token_call(
+// The sole supported spender consumes USDT for the supported HyperEVM route.
+// Limit outstanding authority across sessions and never layer a second grant
+// over an existing one. A zero reset must remain available to any spender.
+const MAX_USDT_ALLOWANCE: u64 = 1_000 * 1_000_000;
+
+fn check_allowance(token: Address, spender: Address, value: U256) -> Result<(), String> {
+    if !value.is_zero()
+        && (token != USDT.address
+            || spender != usdt0::ETHEREUM_ADAPTER
+            || value > U256::from(MAX_USDT_ALLOWANCE))
+    {
+        return Err("Only USDT allowances up to 1,000 USDT for the USDT0 adapter or zero revocations are supported".into());
+    }
+    Ok(())
+}
+
+pub(super) async fn read_allowance(
+    provider: &DynProvider,
+    token: Address,
+    owner: Address,
+    spender: Address,
+) -> Result<U256, String> {
+    new_contract_api(provider.clone(), token)
+        .allowance(owner, spender)
+        .block(alloy::eips::BlockId::pending())
+        .call()
+        .await
+        .map_err(|_| "Cannot verify the current ERC-20 allowance".into())
+}
+
+async fn review_known_token_call(
+    provider: &DynProvider,
+    owner: Address,
     review: &mut WalletConnectReview,
     chain: u32,
     target: Address,
     input: &[u8],
     eth_value: U256,
-) -> Result<(), String> {
+) -> Result<TransactionPolicy, String> {
     if !eth_value.is_zero() {
         return Err("This ERC-20 call cannot include an ETH payment".into());
     }
     if input.starts_with(&approveCall::SELECTOR) {
         let call = decode_canonical::<approveCall>(input)
             .ok_or("Invalid or noncanonical approval calldata")?;
-        review.title = "Approve ERC-20 allowance".into();
+        check_allowance(target, call.spender, call.value)?;
+        let current = read_allowance(provider, target, owner, call.spender).await?;
+        if !call.value.is_zero() && !current.is_zero() {
+            return Err("Revoke the existing allowance and confirm it is cleared before approving a new one".into());
+        }
+        review.title = if call.value.is_zero() {
+            "Revoke ERC-20 allowance"
+        } else {
+            "Approve USDT0 allowance"
+        }
+        .into();
+        review.fields.push((
+            "Current allowance".into(),
+            allowance_amount(chain, target, current),
+        ));
         review.spender = Some(call.spender.to_checksum(None));
         review.allowance = Some(allowance_amount(chain, target, call.value));
+        return Ok(TransactionPolicy::Allowance {
+            token: target,
+            spender: call.spender,
+            current,
+        });
     } else if input.starts_with(&transferCall::SELECTOR) {
         let call = decode_canonical::<transferCall>(input)
             .ok_or("Invalid or noncanonical transfer calldata")?;
@@ -130,7 +187,7 @@ fn review_known_token_call(
     } else {
         return Err("Only ERC-20 transfer and approve contract calls are supported".into());
     }
-    Ok(())
+    Ok(TransactionPolicy::Decoded)
 }
 
 #[cfg(test)]
@@ -381,34 +438,18 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn walletconnect_reviews_mainnet_usdt_approval() {
-        let sender = address!("1000000000000000000000000000000000000000");
-        let spender = address!("6c96de32cea08842dcc4058c14d3aaad7fa41dee");
-        let token = address!("dac17f958d2ee523a2206206994597c13d831ec7");
-        let calldata = approveCall {
-            spender,
-            value: U256::from(10_000_000),
+    #[test]
+    fn only_bounded_adapter_allowances_or_revocations_are_allowed() {
+        let adapter = usdt0::ETHEREUM_ADAPTER;
+        let cap = U256::from(MAX_USDT_ALLOWANCE);
+        let other = Address::repeat_byte(1);
+        assert!(check_allowance(USDT.address, adapter, cap).is_ok());
+        for value in [cap + U256::ONE, U256::MAX] {
+            assert!(check_allowance(USDT.address, adapter, value).is_err());
         }
-        .abi_encode();
-        let tx = TransactionRequest::default()
-            .to(token)
-            .input(TransactionInput::new(calldata.into()));
-        let provider = RootProvider::<alloy::network::Ethereum>::new_http(
-            "http://127.0.0.1:1".parse().unwrap(),
-        )
-        .erased();
-        let mut review = WalletConnectReview::default();
-        let policy = review_transaction(&provider, &tx, &mut review, MAINNET_ID, sender)
-            .await
-            .unwrap();
-
-        assert_eq!(policy, TransactionPolicy::Decoded);
-        assert_eq!(review.spender, Some(spender.to_checksum(None)));
-        assert_eq!(
-            review.allowance.as_deref(),
-            Some("10.000000 USDT (0xdAC17F958D2ee523a2206206994597C13D831ec7)"),
-        );
+        assert!(check_allowance(USDT.address, other, U256::ONE).is_err());
+        assert!(check_allowance(other, adapter, U256::ONE).is_err());
+        assert!(check_allowance(other, other, U256::ZERO).is_ok());
     }
 
     #[tokio::test]
