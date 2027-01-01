@@ -26,10 +26,18 @@ class RootStore {
   }
 
   async request_prices() {
+    const { btc, eth } = this.wallet
+    btc.usd_price = 0
+    eth.usd_price = 0
     const res = await commands.priceFeed().then(unwrap_result)
 
-    this.wallet.btc.usd_price = res.btc_usd
-    this.wallet.eth.usd_price = res.eth_usd
+    btc.usd_price = res.btc_usd
+    eth.usd_price = res.eth_usd
+    // Expire this wallet's snapshot even if the user leaves the window open.
+    setTimeout(() => {
+      btc.usd_price = 0
+      eth.usd_price = 0
+    }, 5 * 60_000)
   }
 
   async request_mnemonic_list() {

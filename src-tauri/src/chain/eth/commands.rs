@@ -162,16 +162,21 @@ pub async fn estimate_transfer(
         .await
         .map_err(|e| e.to_string())?;
 
-    let eth_price = price_feed.get_price(ETH_USD_PRICE_FEED).await?;
-
-    let fee_in_eth = format_units(res.fee_ceiling, "ether").map_err(|e| e.to_string())?;
-    let eth_price_f64: f64 = eth_price
-        .parse()
-        .map_err(|_| "Failed to parse ETH price".to_string())?;
-    let fee_in_eth_f64: f64 = fee_in_eth
-        .parse()
-        .map_err(|_| "Failed to parse fee".to_string())?;
-    let fee_in_usd = eth_price_f64 * fee_in_eth_f64;
+    // Fiat is optional. Oracle availability must not decide whether a native
+    // amount can be reviewed or signed.
+    let fee_in_usd = price_feed
+        .get_price(ETH_USD_PRICE_FEED)
+        .await
+        .ok()
+        .and_then(|price| price.parse::<f64>().ok())
+        .and_then(|price| {
+            let fee = format_units(res.fee_ceiling, "ether")
+                .ok()?
+                .parse::<f64>()
+                .ok()?;
+            Some(price * fee)
+        })
+        .filter(|v| v.is_finite() && *v > 0.0);
 
     let fee_ceiling_u64 = res.fee_ceiling.saturating_to::<u64>() / 10u64.pow(9);
     Ok(TransferEstimation {

@@ -122,9 +122,10 @@
         <p>{t.amount} {selected?.symbol}</p>
         <p class="muted">Estimated gas: {t.estimation.estimated_gas}</p>
         <p class="muted">
-          Network fee ceiling: {t.estimation.fee_ceiling} gwei · ~${t.estimation.fee_in_usd.toFixed(
-            2,
-          )}
+          Network fee ceiling: {t.estimation.fee_ceiling} gwei
+          {#if t.estimation.fee_in_usd !== null}
+            · ~${t.estimation.fee_in_usd.toFixed(2)}
+          {/if}
         </p>
         <div class="row">
           <button

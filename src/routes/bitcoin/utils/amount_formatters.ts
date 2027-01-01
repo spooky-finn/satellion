@@ -24,6 +24,7 @@ export function sat2usd(
   usd_price: number | string,
   fraction_digits?: number,
 ): string {
+  if (!(Number(usd_price) > 0)) return 'USD unavailable'
   const usd_amount = (Number(satoshi) * Number(usd_price)) / 1e8
 
   return fmt_usd(usd_amount, fraction_digits)
