@@ -15,15 +15,17 @@ use crate::{
 pub struct WalletSecret {
     pub(crate) mnemonic: String,
     pub(crate) passphrase: String,
+    pub(crate) recovery_passphrase: String,
 }
 
 pub type Secretik = Arc<SecretBox<WalletSecret>>;
 
 impl WalletSecret {
-    pub fn new(mnemonic: String, passphrase: String) -> Secretik {
+    pub fn new(mnemonic: String, passphrase: String, recovery_passphrase: String) -> Secretik {
         Arc::new(shush_rs::SecretBox::new(Box::new(Self {
             mnemonic,
             passphrase,
+            recovery_passphrase,
         })))
     }
 }
@@ -50,13 +52,25 @@ impl Wallet {
         passphrase: String,
         birth_date: Option<u64>,
     ) -> Result<Self, String> {
+        let recovery = config.xprk_passphrase(&passphrase).to_owned();
+        Self::with_credentials(config, name, mnemonic, passphrase, recovery, birth_date)
+    }
+
+    pub(crate) fn with_credentials(
+        config: Config,
+        name: String,
+        mnemonic: String,
+        passphrase: String,
+        recovery_passphrase: String,
+        birth_date: Option<u64>,
+    ) -> Result<Self, String> {
         mnemonic::validate(&mnemonic)?;
-        let secret = WalletSecret::new(mnemonic, passphrase);
+        let secret = WalletSecret::new(mnemonic, passphrase, recovery_passphrase);
         Ok(Wallet {
             name,
             last_used_chain: BlockChain::Bitcoin,
             birth_date,
-            version: 1,
+            version: 2,
             walletconnect: BTreeMap::new(),
             btc: btc::BitcoinWallet::new(config.clone(), Arc::clone(&secret)),
             eth: eth::EthereumWallet::new(config.clone(), secret),

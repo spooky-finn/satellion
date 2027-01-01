@@ -10,7 +10,7 @@
   const m = $derived(flow.mnemonic)
 </script>
 
-<h1>{flow.mode === 'import' ? 'Import' : 'Imagine a passphrase'}</h1>
+<h1>{flow.mode === 'import' ? 'Import' : 'Protect your wallet'}</h1>
 <form
   class="stack compact items-center wallet-form"
   onsubmit={(event) => {
@@ -31,14 +31,16 @@
   >
   {#if flow.mode === 'import'}
     <RecoveryWords {flow} />
-  {:else}
-    <p class="passphrase-help">
-      Use at least {MIN_PASSPHRASE_LEN} characters. Think of your wallet
-      passphrase as an extra lock on your wallet. Your recovery words are the
-      key, and the passphrase is the secret code that makes the key work. Keep
-      the passphrase stored separately from your recovery words.
-    </p>
   {/if}
+  <p class="passphrase-help">
+    Use a unique vault password of at least {MIN_PASSPHRASE_LEN} characters. It
+    unlocks this file. Back up your words and any BIP39 passphrase separately.
+    {#if flow.mode === 'import'}
+      Enter the original BIP39 passphrase exactly, or leave it empty if none was
+      used. Older Satellion wallets used the original password unless omission
+      was enabled.
+    {/if}
+  </p>
   <PassphraseFields {flow} />
   <button
     class="btn preset-filled-primary-500"

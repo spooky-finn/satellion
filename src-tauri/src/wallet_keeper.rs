@@ -24,9 +24,11 @@ impl WalletKeeper {
         config: Config,
         mnemonic: &str,
         passphrase: &str,
+        recovery_passphrase: &str,
         name: &str,
         flow: CreationFlow,
     ) -> Result<Wallet, String> {
+        validate_password(passphrase, recovery_passphrase)?;
         let name = if name.is_empty() {
             self.gen_wallet_default_name()?
         } else {
@@ -36,11 +38,12 @@ impl WalletKeeper {
             CreationFlow::Import => None,
             CreationFlow::Generation => Some(utils::now()),
         };
-        let wallet = Wallet::new(
+        let wallet = Wallet::with_credentials(
             config,
             name,
             mnemonic.to_string(),
             passphrase.to_string(),
+            recovery_passphrase.to_string(),
             birth_date,
         )?;
         self.repository.save(&wallet)?;
@@ -65,5 +68,37 @@ impl WalletKeeper {
 
         let next_ordinal = max_ordinal + 1;
         Ok(format!("Wallet_{}", next_ordinal))
+    }
+}
+
+fn validate_password(password: &str, recovery: &str) -> Result<(), String> {
+    use crate::config::MIN_PASSPHRASE_LEN;
+    if password.trim().chars().count() < MIN_PASSPHRASE_LEN {
+        return Err(format!(
+            "Use at least {MIN_PASSPHRASE_LEN} characters for the vault password"
+        ));
+    }
+    if password == recovery {
+        return Err("Choose a vault password distinct from the recovery passphrase".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creation_policy_is_independent_of_recovery_credentials() {
+        for flow in [CreationFlow::Generation, CreationFlow::Import] {
+            let result =
+                WalletKeeper::default().create(Config::default(), "", "🔐🔐🔐🔐", "", "test", flow);
+            assert!(result.err().unwrap().contains("vault password"));
+        }
+        let password = "long vault password";
+        assert!(validate_password(password, password).is_err());
+        assert!(validate_password(password, "").is_ok());
+        assert!(validate_password(password, "abc").is_ok());
+        assert!(validate_password("                  ", "").is_err());
     }
 }

@@ -63,10 +63,10 @@ impl BitcoinWallet {
     pub fn prk(&self) -> Result<Prk, String> {
         let secret = self.secret.expose_secret();
         let mnemonic = bip39::Mnemonic::parse_in_normalized(Language::English, &secret.mnemonic)
-            .map_err(|e| e.to_string())?;
-        let seed = mnemonic.to_seed(self.config.xprk_passphrase(&secret.passphrase));
-        let xpriv = bip32::Xpriv::new_master(self.config.btc.network(), &seed)
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "Invalid recovery phrase".to_owned())?;
+        let seed = zeroize::Zeroizing::new(mnemonic.to_seed(&secret.recovery_passphrase));
+        let xpriv = bip32::Xpriv::new_master(self.config.btc.network(), &seed[..])
+            .map_err(|_| "Could not derive Bitcoin signer".to_owned())?;
         Ok(Prk { xpriv })
     }
 

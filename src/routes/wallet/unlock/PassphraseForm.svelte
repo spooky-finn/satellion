@@ -13,11 +13,11 @@
   }}
 >
   <label class="field">
-    <span class="sr-only">Passphrase</span>
+    <span class="sr-only">Vault password</span>
     <input
       class="input input-soft login-passphrase"
       type="password"
-      placeholder="Passphrase"
+      placeholder="Vault password"
       autocomplete="off"
       bind:value={unlock.passphrase}
       {@attach (element) => {

@@ -91,6 +91,8 @@ export class CreateFlow {
   clearSecrets() {
     this.mnemonic.mnemonic = []
     this.mnemonic.verification_words = {}
+    this.mnemonic.passphrase_store.recovery = ''
+    this.mnemonic.passphrase_store.repeat_recovery = ''
     this.mnemonic.passphrase_store.passphrase = ''
     this.mnemonic.passphrase_store.repeat_passphrase = ''
     this.words = []

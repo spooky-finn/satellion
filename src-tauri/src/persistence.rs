@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use walletconnect_core::SavedConnections;
+use zeroize::Zeroize;
 
 use crate::{
     config::{Config, constants::BlockChain},
@@ -20,7 +21,13 @@ pub struct ChainSet {
 #[derive(Serialize, Deserialize)]
 pub struct WalletEntity {
     pub name: String,
-    pub mnemonic: String,
+    // A v1 reader must reject v2 rather than derive the wrong wallet using the vault password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mnemonic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_words: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_passphrase: Option<String>,
     pub chain_set: ChainSet,
     pub last_used_chain: u16,
     pub birth_date: Option<u64>,
@@ -29,9 +36,33 @@ pub struct WalletEntity {
     walletconnect: BTreeMap<String, SavedConnections>,
 }
 
+impl Drop for WalletEntity {
+    fn drop(&mut self) {
+        self.mnemonic.zeroize();
+        self.recovery_words.zeroize();
+        self.recovery_passphrase.zeroize();
+    }
+}
+
 impl WalletEntity {
-    pub fn to_model(self, config: Config, passphrase: &str) -> Result<Wallet, String> {
-        let secret = WalletSecret::new(self.mnemonic, passphrase.to_owned());
+    pub fn to_model(mut self, config: Config, passphrase: &str) -> Result<Wallet, String> {
+        let (words, recovery) = match (
+            self.version,
+            &self.mnemonic,
+            &self.recovery_words,
+            &self.recovery_passphrase,
+        ) {
+            (1, Some(_), None, None) => (
+                self.mnemonic.take().unwrap(),
+                config.xprk_passphrase(passphrase).to_owned(),
+            ),
+            (2, None, Some(_), Some(_)) => (
+                self.recovery_words.take().unwrap(),
+                self.recovery_passphrase.take().unwrap(),
+            ),
+            _ => return Err("Unsupported wallet credential format".into()),
+        };
+        let secret = WalletSecret::new(words, passphrase.to_owned(), recovery);
         Ok(Wallet {
             keeper: WalletKeeper::default(),
             name: self.name.clone(),
@@ -49,14 +80,18 @@ impl WalletEntity {
             birth_date: self.birth_date,
             config,
             version: self.version,
-            walletconnect: self.walletconnect,
+            walletconnect: std::mem::take(&mut self.walletconnect),
         })
     }
 
     pub fn from_model(wallet: &Wallet) -> Self {
         WalletEntity {
             name: wallet.name.clone(),
-            mnemonic: wallet.btc.with_secret(|secret| secret.mnemonic.clone()),
+            mnemonic: (wallet.version == 1).then(|| wallet.btc.with_secret(|s| s.mnemonic.clone())),
+            recovery_words: (wallet.version == 2)
+                .then(|| wallet.btc.with_secret(|s| s.mnemonic.clone())),
+            recovery_passphrase: (wallet.version == 2)
+                .then(|| wallet.btc.with_secret(|s| s.recovery_passphrase.clone())),
             chain_set: ChainSet {
                 bitcoin: crate::chain::btc::persistence::WalletStored::from(&wallet.btc),
                 ethereum: crate::chain::eth::persistence::WalletStored::from(&wallet.eth),
@@ -205,6 +240,36 @@ impl WalletRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn password_changes_leave_both_accounts_unchanged() {
+        for recovery in ["", "abc"] {
+            let wallet = Wallet::with_credentials(
+                Config::default(),
+                "vault".into(),
+                crate::mnemonic::TEST_MNEMONIC.into(),
+                "long vault password".into(),
+                recovery.into(),
+                None,
+            )
+            .unwrap();
+            let entity = WalletEntity::from_model(&wallet);
+            let json = serde_json::to_string(&entity).unwrap();
+            assert!(!json.contains("long vault password"));
+            assert!(!json.contains("\"mnemonic\""));
+            let reopened = entity
+                .to_model(Config::default(), "other vault password")
+                .unwrap();
+            assert_eq!(
+                wallet.eth.addresses().unwrap(),
+                reopened.eth.addresses().unwrap()
+            );
+            assert_eq!(
+                wallet.btc.unlock().unwrap().active_account.address,
+                reopened.btc.unlock().unwrap().active_account.address
+            );
+        }
+    }
 
     #[test]
     fn replacing_an_encrypted_wallet_preserves_the_secret_and_latest_state() {
