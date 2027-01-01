@@ -148,7 +148,8 @@ impl WalletRepository {
     ) -> Result<Wallet, String> {
         let raw = fs::read(self.get_file_path(wallet_name)).map_err(|e| e.to_string())?;
         let data: Envelope = serde_json::from_slice(&raw).map_err(|_| "Invalid vault file")?;
-        let decrypted_json = encryptor::decrypt(&data, passphrase.as_bytes())?;
+        let decrypted_json =
+            zeroize::Zeroizing::new(encryptor::decrypt(&data, passphrase.as_bytes())?);
         let mut wallet = Self::recover(&decrypted_json, config, passphrase, known_address)?;
         if self.get_file_path(&wallet.name) != self.get_file_path(wallet_name) {
             return Err("Vault filename differs from its authenticated name".into());
@@ -189,11 +190,12 @@ impl WalletRepository {
 
     fn encode(wallet: &Wallet) -> Result<Vec<u8>, String> {
         let persisted_wallet = WalletEntity::from_model(wallet)?;
-        let json = serde_json::to_string(&persisted_wallet)
+        let mut json = zeroize::Zeroizing::new(Vec::new());
+        serde_json::to_writer(&mut *json, &persisted_wallet)
             .map_err(|e| format!("Could not serialize wallet: {}", e))?;
         let ciphertext = wallet.btc.with_secret(|secret| {
             encryptor::encrypt(
-                json.as_bytes(),
+                &json,
                 secret.passphrase.as_bytes(),
                 persisted_wallet.version,
             )
