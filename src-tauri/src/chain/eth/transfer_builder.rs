@@ -8,7 +8,7 @@ use alloy::{
     consensus::{SignableTransaction, TxEnvelope},
     network::{TransactionBuilder, TxSignerSync},
     primitives::{
-        Address, FixedBytes, TxKind, U256,
+        Address, TxKind, U256,
         utils::{format_ether, format_units},
     },
     providers::Provider,
@@ -22,7 +22,6 @@ use crate::eth::{
     constants::ETH,
     erc20_retriver::{Erc20Contract::transferCall, new_contract_api},
     fee_estimator::{FeeEstimator, FeeMode},
-    provider::broadcast_signed,
     token::Token,
 };
 
@@ -215,13 +214,14 @@ impl TxBuilder {
         Ok(metadata)
     }
 
-    pub async fn sign_and_send_tx(
+    #[cfg(test)]
+    async fn sign_and_send_tx(
         &mut self,
         signer: &PrivateKeySigner,
-    ) -> Result<FixedBytes<32>, String> {
+    ) -> Result<alloy::primitives::B256, String> {
         let nonce = self.pending_nonce(signer.address()).await?;
         let envelope = self.sign_pending_tx(signer, nonce)?;
-        broadcast_signed(&self.provider, envelope).await
+        super::provider::broadcast_signed(&self.provider, envelope).await
     }
 
     pub(crate) fn review_pending(&self) -> Result<(PendingTxMeta, String), String> {

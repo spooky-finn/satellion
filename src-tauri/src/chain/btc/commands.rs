@@ -180,7 +180,10 @@ pub async fn discover_wallet(sk: tauri::State<'_, SK>) -> Result<DiscoveryReport
 #[specta]
 #[tauri::command]
 #[tracing::instrument(name = "sync_utxos", skip_all, err)]
-pub async fn sync_utxos(sk: tauri::State<'_, SK>) -> Result<Vec<UtxoView>, String> {
+pub async fn sync_utxos(
+    sk: tauri::State<'_, SK>,
+    tx_repository: tauri::State<'_, TxRepository>,
+) -> Result<Vec<UtxoView>, String> {
     let mut sk = sk.lock().await;
     let wallet = sk.wallet()?;
     let prk = wallet.btc.prk()?;
@@ -196,6 +199,32 @@ pub async fn sync_utxos(sk: tauri::State<'_, SK>) -> Result<Vec<UtxoView>, Strin
         .await
         .map_err(|e| e.to_string())?;
 
+    // A matching unspent output is positive evidence. Its absence proves
+    // nothing (a sweep, spent change, or a provider outage are all possible).
+    let unresolved = tx_repository.unresolved(
+        &wallet.name,
+        BlockChain::Bitcoin,
+        wallet.btc.active_account as i32,
+    )?;
+    for row in unresolved {
+        let Ok(hash) = row.tx_hash.parse::<Txid>() else {
+            continue;
+        };
+        if let Some(output) = received_utxos.iter().find(|coin| coin.tx_id == hash) {
+            if output.height > 0 {
+                tx_repository.update_status(
+                    &wallet.name,
+                    BlockChain::Bitcoin,
+                    &row.tx_hash,
+                    TxStatus::Confirmed,
+                    Some(i64::from(output.height)),
+                    Some(utils::now() as i64),
+                )?;
+            } else if row.status == TxStatus::Uncertain {
+                tx_repository.accepted(&wallet.name, BlockChain::Bitcoin, &row.tx_hash);
+            }
+        }
+    }
     let account = wallet.btc.get_active_account_mut()?;
     account.utxo_set.replace_all(received_utxos);
 
@@ -317,7 +346,20 @@ async fn approve_and_send(
     tx_repository: &TxRepository,
     handle: &str,
 ) -> Result<(String, u32), String> {
-    let review = Review::claim(sk.lock().await.unexpired_session()?, handle)?;
+    let review = {
+        let mut keeper = sk.lock().await;
+        let session = keeper.unexpired_session()?;
+        let mut review = Review::claim(session, handle)?;
+        tx_repository.warn_on_retry(
+            &mut review.details,
+            &session.wallet.name,
+            BlockChain::Bitcoin,
+            session.wallet.btc.active_account as i32,
+            review.payment.recipient.as_deref(),
+            review.payment.send_value_sat.to_string(),
+        )?;
+        review
+    };
     let payment = &review.payment;
     let bump = payment.recipient.is_none();
     let action = if bump {
@@ -346,6 +388,35 @@ async fn approve_and_send(
         wallet.persist()?;
     }
     review.live()?;
+    let chain_data = BtcChainData {
+        vsize: Some(vsize),
+        rbf: true,
+        parent_tx_id: bump.then(|| signed_tx.input[0].previous_output.txid.to_string()),
+        change_value_sat: payment
+            .has_change()
+            .then(|| signed_tx.output[0].value.to_sat()),
+    };
+    tx_repository.stage(NewTx {
+        tx_hash: local_id.clone(),
+        wallet_name: wallet.name.clone(),
+        chain: BlockChain::Bitcoin,
+        account_index: wallet.btc.active_account as i32,
+        direction: if bump {
+            TxDirection::SelfTransfer
+        } else {
+            TxDirection::Outgoing
+        },
+        status: TxStatus::Uncertain,
+        from_address: None,
+        to_address: payment.recipient.clone(),
+        amount: payment.send_value_sat.to_string(),
+        fee: Some(payment.fee.to_string()),
+        block_height: None,
+        chain_data: serde_json::to_value(chain_data)
+            .map_err(|_| "Cannot encode Bitcoin history")?,
+        created_at: utils::now() as i64,
+    })?;
+    review.live()?;
     tokio::select! {
         biased;
         _ = review.access.cancelled() => return Err(format!("Wallet locked. Check {local_id} before retrying.")),
@@ -355,34 +426,6 @@ async fn approve_and_send(
             }
         }
     }
-    let tx_id = local_id;
-    let chain_data = BtcChainData {
-        vsize: Some(vsize),
-        rbf: true,
-        parent_tx_id: bump.then(|| signed_tx.input[0].previous_output.txid.to_string()),
-        change_value_sat: payment
-            .has_change()
-            .then(|| signed_tx.output[0].value.to_sat()),
-    };
-    let _ = tx_repository.insert(NewTx {
-        tx_hash: tx_id.clone(),
-        wallet_name: wallet.name.clone(),
-        chain: BlockChain::Bitcoin,
-        account_index: wallet.btc.active_account as i32,
-        direction: if bump {
-            TxDirection::SelfTransfer
-        } else {
-            TxDirection::Outgoing
-        },
-        status: TxStatus::Pending,
-        from_address: None,
-        to_address: payment.recipient.clone(),
-        amount: payment.send_value_sat as i64,
-        fee: Some(payment.fee as i32),
-        block_height: None,
-        chain_data: serde_json::to_value(chain_data).unwrap_or_default(),
-        created_at: utils::now() as i64,
-    });
-
-    Ok((tx_id, payment.fee))
+    tx_repository.accepted(&wallet.name, BlockChain::Bitcoin, &local_id);
+    Ok((local_id, payment.fee))
 }

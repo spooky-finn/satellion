@@ -255,13 +255,13 @@ enabled: boolean;
  */
 socks5_proxy: string }
 export type TxDirection = "incoming" | "outgoing" | "selftransfer"
-export type TxRecord = { tx_hash: string; wallet_name: string; chain: BlockChain; account_index: number; direction: TxDirection; status: TxStatus; from_address: string | null; to_address: string | null; amount: string; fee: number | null; block_height: string | null; 
+export type TxRecord = { tx_hash: string; wallet_name: string; chain: BlockChain; account_index: number; direction: TxDirection; status: TxStatus; from_address: string | null; to_address: string | null; amount: string; fee: string | null; block_height: string | null;
 /**
  * Chain-specific JSON payload. Stored verbatim so the frontend can decode
  * it according to the [`chain`] discriminator.
  */
 chain_data: string; created_at: string; confirmed_at: string | null }
-export type TxStatus = "pending" | "confirmed" | "failed"
+export type TxStatus = "uncertain" | "pending" | "replaced" | "confirmed" | "failed"
 export type UnlockDto = { ethereum: EthereumUnlock; bitcoin: BitcoinUnlock; last_used_chain: BlockChain }
 export type UtxoView = { utxo_id: OutPointRef; value: string; deriv_path: string; address_label: string | null; confirmed: boolean }
 export type WalletConnectConfigChange = "unchanged" | "reset_and_notify" | "reset_offline"

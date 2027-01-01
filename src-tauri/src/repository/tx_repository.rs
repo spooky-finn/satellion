@@ -1,5 +1,5 @@
 use chrono::{TimeZone, Utc};
-use diesel::{prelude::*, r2d2::ConnectionManager, result::Error};
+use diesel::{prelude::*, r2d2::ConnectionManager};
 use r2d2::Pool;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -25,7 +25,9 @@ pub enum TxDirection {
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum TxStatus {
+    Uncertain,
     Pending,
+    Replaced,
     Confirmed,
     Failed,
 }
@@ -64,8 +66,8 @@ pub struct NewTx {
     pub status: TxStatus,
     pub from_address: Option<String>,
     pub to_address: Option<String>,
-    pub amount: i64,
-    pub fee: Option<i32>,
+    pub amount: String,
+    pub fee: Option<String>,
     pub block_height: Option<i64>,
     pub chain_data: serde_json::Value,
     pub created_at: i64,
@@ -82,8 +84,8 @@ struct NewTxRow<'a> {
     status: &'a str,
     from_address: Option<&'a str>,
     to_address: Option<&'a str>,
-    amount: i64,
-    fee: Option<i32>,
+    amount: String,
+    fee: Option<String>,
     block_height: Option<i64>,
     chain_data: String,
     created_at: i64,
@@ -100,8 +102,8 @@ struct TxRow {
     status: String,
     from_address: Option<String>,
     to_address: Option<String>,
-    amount: i64,
-    fee: Option<i32>,
+    amount: String,
+    fee: Option<String>,
     block_height: Option<i64>,
     chain_data: String,
     created_at: i64,
@@ -119,7 +121,7 @@ pub struct TxRecord {
     pub from_address: Option<String>,
     pub to_address: Option<String>,
     pub amount: String,
-    pub fee: Option<i32>,
+    pub fee: Option<String>,
     pub block_height: Option<String>,
     /// Chain-specific JSON payload. Stored verbatim so the frontend can decode
     /// it according to the [`chain`] discriminator.
@@ -132,15 +134,30 @@ impl TryFrom<TxRow> for TxRecord {
     type Error = String;
 
     fn try_from(row: TxRow) -> Result<Self, Self::Error> {
-        // SQLite's shared amount column is i64. New Ethereum rows also store
-        // their full uint256 in chain_data; older rows only have the column.
-        let amount = if row.chain == "ethereum" {
-            serde_json::from_str::<serde_json::Value>(&row.chain_data)
-                .ok()
-                .and_then(|data| data.get("amount_base_units")?.as_str().map(str::to_owned))
-        } else {
-            None
-        };
+        // Older Ethereum summaries saturated at i32::MAX. Recover the exact
+        // execution ceiling from the original gas terms whenever available.
+        let mut amount = row.amount;
+        let mut fee = row.fee;
+        if row.chain == "ethereum"
+            && let Ok(data) = serde_json::from_str::<serde_json::Value>(&row.chain_data)
+        {
+            if let Some(value) = data["amount_base_units"].as_str() {
+                amount = value.to_owned();
+            }
+            if let (Some(gas), Some(price)) = (
+                data["gas_limit"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u64>().ok()),
+                data["max_fee_per_gas"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u128>().ok()),
+            ) {
+                fee = Some(
+                    (alloy::primitives::U256::from(gas) * alloy::primitives::U256::from(price))
+                        .to_string(),
+                );
+            }
+        }
         Ok(Self {
             tx_hash: row.tx_hash,
             wallet_name: row.wallet_name,
@@ -154,8 +171,8 @@ impl TryFrom<TxRow> for TxRecord {
                 .map_err(|e| format!("unknown tx status '{}': {e}", row.status))?,
             from_address: row.from_address,
             to_address: row.to_address,
-            amount: amount.unwrap_or_else(|| row.amount.to_string()),
-            fee: row.fee,
+            amount,
+            fee,
             block_height: row.block_height.map(|h| h.to_string()),
             chain_data: row.chain_data,
             created_at: unix_timestamp_to_iso(row.created_at)?,
@@ -184,7 +201,69 @@ impl TxRepository {
         }
     }
 
-    pub fn insert(&self, tx: NewTx) -> Result<TxRecord, String> {
+    /// A duplicate hash cannot silently replace another wallet's history.
+    /// A failed journal write must stop the RPC call.
+    pub fn stage(&self, mut tx: NewTx) -> Result<(), String> {
+        tx.status = TxStatus::Uncertain;
+        self.insert(tx).map(|_| ())
+    }
+
+    /// Never tell the user a payment failed solely because its acknowledgement
+    /// could not be written. The pre-broadcast record remains recoverable.
+    pub fn accepted(&self, wallet: &str, network: BlockChain, hash: &str) {
+        if self
+            .update_status(wallet, network, hash, TxStatus::Pending, None, None)
+            .is_err()
+        {
+            tracing::warn!("Could not record RPC acceptance. Check transaction history.");
+        }
+    }
+
+    pub fn unresolved(
+        &self,
+        wallet: &str,
+        network: BlockChain,
+        account: i32,
+    ) -> Result<Vec<TxRecord>, String> {
+        use crate::schema::transactions::dsl::*;
+        let mut conn = self.base.get_conn().map_err(|e| e.to_string())?;
+        transactions
+            .filter(wallet_name.eq(wallet))
+            .filter(chain.eq(chain_as_str(network)))
+            .filter(account_index.eq(account))
+            .filter(status.eq_any(["pending", "uncertain"]))
+            .order(created_at.desc())
+            .select(TxRow::as_select())
+            .load(&mut conn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(TxRecord::try_from)
+            .collect()
+    }
+
+    pub fn warn_on_retry(
+        &self,
+        details: &mut String,
+        wallet: &str,
+        network: BlockChain,
+        account: i32,
+        recipient: Option<&str>,
+        units: String,
+    ) -> Result<(), String> {
+        if let Some(prior) = self
+            .unresolved(wallet, network, account)?
+            .into_iter()
+            .find(|tx| tx.to_address.as_deref() == recipient && tx.amount == units)
+        {
+            details.insert_str(0, &format!(
+                "Check a previous {} payment with the same destination and base units before approving again: {}\n\n",
+                prior.status, prior.tx_hash
+            ));
+        }
+        Ok(())
+    }
+
+    fn insert(&self, tx: NewTx) -> Result<TxRecord, String> {
         let chain_data_str =
             serde_json::to_string(&tx.chain_data).map_err(|e| format!("encode chain_data: {e}"))?;
         let row = NewTxRow {
@@ -204,16 +283,32 @@ impl TxRepository {
         };
 
         let mut conn = self.base.get_conn().map_err(|e| e.to_string())?;
-        let inserted: TxRow = diesel::insert_into(transactions::table)
+        // A freshly approved retry can reproduce the same signed hash, e.g.
+        // a sweep with no change output. Permit this only for an unresolved
+        // attempt by the same account. Never overwrite intent or a receipt.
+        let insert = diesel::insert_into(transactions::table)
             .values(&row)
-            .returning(TxRow::as_returning())
-            .get_result(&mut conn)
-            .map_err(|e| match e {
-                Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _) => {
-                    format!("tx already recorded: {}", tx.tx_hash)
-                }
-                other => other.to_string(),
-            })?;
+            .on_conflict(transactions::tx_hash)
+            .do_update()
+            .set(transactions::status.eq("uncertain"));
+        let inserted: TxRow = diesel::query_dsl::methods::FilterDsl::filter(
+            insert,
+            transactions::status
+                .eq("uncertain")
+                .and(transactions::wallet_name.eq(&tx.wallet_name))
+                .and(transactions::chain.eq(chain_as_str(tx.chain)))
+                .and(transactions::account_index.eq(tx.account_index)),
+        )
+        .returning(TxRow::as_returning())
+        .get_result(&mut conn)
+        .optional()
+        .map_err(|_| "Cannot save transaction history. Broadcast stopped.")?
+        .ok_or_else(|| {
+            format!(
+                "tx already recorded: {}. Check it before retrying.",
+                tx.tx_hash
+            )
+        })?;
         TxRecord::try_from(inserted)
     }
 
@@ -251,7 +346,8 @@ impl TxRepository {
             transactions
                 .filter(wallet_name.eq(wallet))
                 .filter(chain.eq(chain_as_str(chain_id)))
-                .filter(tx_hash.eq(hash)),
+                .filter(tx_hash.eq(hash))
+                .filter(status.eq_any(["pending", "uncertain"])),
         )
         .set((
             status.eq(new_status.as_ref()),
@@ -306,7 +402,11 @@ mod tests {
     use crate::db::MIGRATIONS;
 
     fn make_pool() -> Pool<ConnectionManager<SqliteConnection>> {
-        let manager = ConnectionManager::<SqliteConnection>::new(":memory:");
+        open_pool(":memory:")
+    }
+
+    fn open_pool(path: &str) -> Pool<ConnectionManager<SqliteConnection>> {
+        let manager = ConnectionManager::<SqliteConnection>::new(path);
         let pool = Pool::builder().max_size(1).build(manager).unwrap();
         let mut conn = pool.get().unwrap();
         conn.run_pending_migrations(MIGRATIONS).unwrap();
@@ -332,8 +432,8 @@ mod tests {
             status: TxStatus::Pending,
             from_address: None,
             to_address: Some("bc1qabc".into()),
-            amount: 10_000,
-            fee: Some(250),
+            amount: "10000".into(),
+            fee: Some("250".into()),
             block_height: None,
             chain_data,
             created_at: 1,
@@ -363,7 +463,7 @@ mod tests {
         for (hash, chain_data) in [
             (
                 "exact",
-                serde_json::json!({"amount_base_units": "10000000000000000000"}),
+                serde_json::json!({"amount_base_units": "10000000000000000000", "gas_limit":"21000", "max_fee_per_gas":"5000000000"}),
             ),
             ("legacy", serde_json::json!({})),
         ] {
@@ -376,7 +476,7 @@ mod tests {
                 status: TxStatus::Pending,
                 from_address: None,
                 to_address: None,
-                amount: i64::MAX,
+                amount: i64::MAX.to_string(),
                 fee: None,
                 block_height: None,
                 chain_data,
@@ -394,7 +494,115 @@ mod tests {
             .unwrap();
         let amount = |hash| &rows.iter().find(|row| row.tx_hash == hash).unwrap().amount;
         assert_eq!(amount("exact"), "10000000000000000000");
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.tx_hash == "exact")
+                .unwrap()
+                .fee
+                .as_deref(),
+            Some("105000000000000")
+        );
         assert_eq!(amount("legacy"), &i64::MAX.to_string());
+    }
+
+    #[test]
+    fn journal_survives_reopen_and_rejects_mutation_and_cross_account_retries() {
+        use crate::schema::transaction_events::dsl as events;
+        use diesel::connection::SimpleConnection;
+        let path = std::env::temp_dir().join(format!(
+            "satellion-history-{}.sqlite",
+            rand::random::<u128>()
+        ));
+        let repo = TxRepository::new(open_pool(path.to_str().unwrap()));
+        let mut tx = NewTx {
+            wallet_name: "alice".into(),
+            chain: BlockChain::Ethereum,
+            account_index: 0,
+            tx_hash: "0xabc".into(),
+            direction: TxDirection::Outgoing,
+            status: TxStatus::Uncertain,
+            from_address: None,
+            to_address: None,
+            amount: alloy::primitives::U256::MAX.to_string(),
+            fee: Some("50000000000000000".into()),
+            block_height: None,
+            chain_data: serde_json::json!({}),
+            created_at: 1,
+        };
+        repo.stage(tx.clone()).unwrap();
+        drop(repo);
+        let pool = open_pool(path.to_str().unwrap());
+        let repo = TxRepository::new(pool.clone());
+        let unresolved = || repo.unresolved("alice", BlockChain::Ethereum, 0).unwrap();
+        let rows = unresolved();
+        assert_eq!(rows[0].status, TxStatus::Uncertain);
+        assert_eq!(rows[0].amount, tx.amount);
+        assert_eq!(rows[0].fee, tx.fee);
+        let mut details = "Send".to_owned();
+        repo.warn_on_retry(
+            &mut details,
+            "alice",
+            BlockChain::Ethereum,
+            0,
+            None,
+            tx.amount.clone(),
+        )
+        .unwrap();
+        assert!(details.contains("0xabc"));
+        tx.account_index = 1;
+        assert!(repo.stage(tx.clone()).is_err());
+        tx.account_index = 0;
+        repo.stage(tx.clone()).unwrap();
+        repo.accepted("alice", BlockChain::Ethereum, "0xabc");
+        assert_eq!(unresolved()[0].status, TxStatus::Pending);
+        assert!(repo.stage(tx.clone()).is_err());
+        repo.update_status(
+            "alice",
+            BlockChain::Ethereum,
+            "0xabc",
+            TxStatus::Confirmed,
+            Some(100),
+            Some(125),
+        )
+        .unwrap();
+        repo.accepted("alice", BlockChain::Ethereum, "0xabc");
+        assert!(unresolved().is_empty());
+        let mut conn = pool.get().unwrap();
+        assert_eq!(
+            events::transaction_events
+                .order(events::id)
+                .select(events::event)
+                .load::<String>(&mut conn)
+                .unwrap(),
+            [
+                "signed",
+                "uncertain",
+                "signed",
+                "uncertain",
+                "pending",
+                "confirmed"
+            ]
+        );
+        assert!(
+            conn.batch_execute("UPDATE transactions SET amount = '1'")
+                .is_err()
+        );
+        assert!(
+            conn.batch_execute("DELETE FROM transaction_events")
+                .is_err()
+        );
+        assert!(
+            conn.batch_execute("UPDATE transaction_events SET event = 'other'")
+                .is_err()
+        );
+        conn.batch_execute("CREATE TRIGGER unable BEFORE INSERT ON transaction_events BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+        drop(conn);
+        tx.tx_hash = "another".into();
+        assert!(repo.stage(tx).is_err());
+        assert!(unresolved().is_empty());
+        drop(repo);
+        drop(pool);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -409,7 +617,7 @@ mod tests {
             status: TxStatus::Pending,
             from_address: Some("0xfrom".into()),
             to_address: Some("0xto".into()),
-            amount: 1,
+            amount: "1".into(),
             fee: None,
             block_height: None,
             chain_data: serde_json::Value::Object(Default::default()),
@@ -434,7 +642,7 @@ mod tests {
             status: TxStatus::Pending,
             from_address: None,
             to_address: None,
-            amount: 0,
+            amount: "0".into(),
             fee: None,
             block_height: None,
             chain_data: serde_json::Value::Object(Default::default()),
