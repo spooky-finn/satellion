@@ -21,7 +21,3 @@ pub fn delete(_account: &str) -> Result<(), BiometricError> {
 pub fn has(_account: &str) -> Result<bool, BiometricError> {
     Ok(false)
 }
-
-pub fn prompt(_reason: &str) -> Result<(), BiometricError> {
-    Err(BiometricError::NotSupported)
-}

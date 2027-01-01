@@ -13,7 +13,10 @@
       <Icon name="fingerprint" />
       <p>Unlock with Touch ID</p>
     </div>
-    <p class="muted">Store your passphrase in the macOS Keychain.</p>
+    <p class="muted">
+      Store the vault password on this Mac. Keychain requires Touch ID or device
+      authentication. Disable before renaming.
+    </p>
   </div>
   <Switch
     checked={s.biometric_enabled}

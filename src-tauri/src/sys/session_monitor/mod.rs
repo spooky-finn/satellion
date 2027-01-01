@@ -25,3 +25,14 @@ pub fn init(
     macos::init_session_events(app.clone());
     triggers::init_session_triggers(app, sk, revocation, event_emitter);
 }
+
+pub(crate) fn idle_time() -> Option<std::time::Duration> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::idle_time()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}

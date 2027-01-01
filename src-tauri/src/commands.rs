@@ -295,7 +295,7 @@ pub async fn unlock_wallet_with_biometric(
 #[tauri::command]
 #[tracing::instrument(name = "is_biometric_unlock_supported", skip_all)]
 pub async fn is_biometric_unlock_supported() -> Result<bool, String> {
-    Ok(biometric::is_supported())
+    biometric::is_supported().map_err(Into::into)
 }
 
 #[specta]
@@ -311,6 +311,7 @@ pub async fn is_biometric_unlock_enabled(wallet_name: String) -> Result<bool, St
 pub async fn enable_biometric_unlock(sk: tauri::State<'_, SK>) -> Result<(), String> {
     let mut sk = sk.lock().await;
     let wallet = sk.wallet()?;
+    let _lock = wallet.keeper.repository.lock_current(wallet)?;
     let passphrase: biometric::Passphrase = SecretBox::new(Box::new(
         wallet.btc.with_secret(|secret| secret.passphrase.clone()),
     ));
@@ -320,8 +321,19 @@ pub async fn enable_biometric_unlock(sk: tauri::State<'_, SK>) -> Result<(), Str
 #[specta]
 #[tauri::command]
 #[tracing::instrument(name = "disable_biometric_unlock", skip_all, err)]
-pub async fn disable_biometric_unlock(wallet_name: String) -> Result<(), String> {
-    biometric::disable(&wallet_name).map_err(Into::into)
+pub async fn disable_biometric_unlock(
+    wallet_name: String,
+    sk: tauri::State<'_, SK>,
+) -> Result<(), String> {
+    let mut keeper = sk.lock().await;
+    let wallet = keeper.wallet()?;
+    let _lock = wallet.keeper.repository.lock_current(wallet)?;
+    if wallet.name != wallet_name
+        && crate::persistence::WalletRepository::sanitize_filename(&wallet.name) != wallet_name
+    {
+        return Err("The active wallet changed".into());
+    }
+    biometric::disable(&wallet.name).map_err(Into::into)
 }
 
 #[specta]
@@ -334,13 +346,13 @@ pub async fn rename_wallet(
 ) -> Result<String, String> {
     let mut sk = sk.lock().await;
     let wallet = sk.wallet()?;
-    let old_name = wallet.name.clone();
-    let passphrase: biometric::Passphrase = SecretBox::new(Box::new(
-        wallet.btc.with_secret(|secret| secret.passphrase.clone()),
-    ));
-    wallet_keeper.repository.rename(wallet, &new_name)?;
+    wallet_keeper.repository.rename(wallet, &new_name, |name| {
+        if biometric::is_enabled(name)? {
+            return Err("Disable Touch ID before renaming the wallet".into());
+        }
+        Ok(())
+    })?;
     let actual_name = wallet.name.clone();
-    let _ = biometric::migrate(&old_name, &actual_name, &passphrase);
     Ok(actual_name)
 }
 
@@ -395,10 +407,12 @@ pub async fn forget_wallet(
         if wallet.name != name || wallet.vault_id != vault_id {
             return Err("The active vault changed".into());
         }
-        wallet.keeper.repository.delete(wallet)
+        wallet
+            .keeper
+            .repository
+            .delete(wallet, |name| biometric::disable(name).map_err(Into::into))
     })?;
     keeper.terminate();
-    biometric::forget(&name);
     Ok(())
 }
 

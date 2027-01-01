@@ -233,7 +233,7 @@ impl WalletRepository {
     }
 
     fn valid_name(&self, name: &str) -> Result<(), String> {
-        if self.sanitize_filename(name).is_empty()
+        if Self::sanitize_filename(name).is_empty()
             || name.chars().any(char::is_control)
             || name.len() > 128
         {
@@ -255,20 +255,31 @@ impl WalletRepository {
         Ok(())
     }
 
+    // Keep the revision stable across Keychain and filesystem operations.
+    pub(crate) fn lock_current(&self, wallet: &Wallet) -> Result<fs::File, String> {
+        let lock = self.lock()?;
+        self.current(wallet)?;
+        Ok(lock)
+    }
+
     pub fn save(&self, wallet: &Wallet) -> Result<(), String> {
         let bytes = Self::encode(wallet)?;
-        let _lock = self.lock()?;
-        self.current(wallet)?;
+        let _lock = self.lock_current(wallet)?;
         atomic_write(&self.get_file_path(&wallet.name), &bytes).map_err(|e| e.to_string())?;
         *wallet.revision.lock().unwrap() = Some(keccak256(&bytes));
         Ok(())
     }
 
-    pub fn rename(&self, wallet: &mut Wallet, new_name: &str) -> Result<(), String> {
+    pub(crate) fn rename(
+        &self,
+        wallet: &mut Wallet,
+        new_name: &str,
+        check: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
         let new_name = new_name.trim();
         self.valid_name(new_name)?;
-        let _lock = self.lock()?;
-        self.current(wallet)?;
+        let _lock = self.lock_current(wallet)?;
+        check(&wallet.name)?;
         let old = self.get_file_path(&wallet.name);
         let new = self.get_file_path(new_name);
         let original = std::mem::replace(&mut wallet.name, new_name.to_owned());
@@ -293,9 +304,13 @@ impl WalletRepository {
         result
     }
 
-    pub(crate) fn delete(&self, wallet: &Wallet) -> Result<(), String> {
-        let _lock = self.lock()?;
-        self.current(wallet)?;
+    pub(crate) fn delete(
+        &self,
+        wallet: &Wallet,
+        cleanup: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _lock = self.lock_current(wallet)?;
+        cleanup(&wallet.name)?;
         fs::remove_file(self.get_file_path(&wallet.name)).map_err(|e| e.to_string())
     }
 
@@ -323,12 +338,12 @@ impl WalletRepository {
     fn get_file_path(&self, wallet_name: &str) -> PathBuf {
         self.directory.join(format!(
             "{}.{EXTENSION}",
-            self.sanitize_filename(wallet_name)
+            Self::sanitize_filename(wallet_name)
         ))
     }
 
     /// Sanitize wallet name for use in filename
-    fn sanitize_filename(&self, name: &str) -> String {
+    pub(crate) fn sanitize_filename(name: &str) -> String {
         name.chars()
             .map(|c| {
                 if c.is_alphanumeric() || c == '-' || c == '_' {
@@ -443,9 +458,23 @@ mod tests {
         loaded
             .btc
             .with_secret(|secret| assert_eq!(secret.mnemonic, mnemonic));
-        assert!(repository.delete(&stale).is_err());
+        assert!(
+            repository
+                .delete(&stale, |_| panic!("stale session ran cleanup"))
+                .is_err()
+        );
         assert!(repository.save(&stale).is_err());
-        repository.rename(&mut wallet, "Renamed").unwrap();
+        assert!(
+            repository
+                .rename(&mut wallet, "Renamed", |_| Err(
+                    "Keychain unavailable".into()
+                ))
+                .is_err()
+        );
+        assert_eq!(wallet.name, "Wallet 1");
+        repository
+            .rename(&mut wallet, "Renamed", |_| Ok(()))
+            .unwrap();
         assert_eq!(
             repository
                 .load(Config::default(), "Renamed", "1111", "")
@@ -453,7 +482,13 @@ mod tests {
                 .vault_id,
             wallet.vault_id
         );
-        repository.delete(&wallet).unwrap();
+        assert!(
+            repository
+                .delete(&wallet, |_| Err("cleanup failed".into()))
+                .is_err()
+        );
+        assert_eq!(repository.ls().unwrap(), ["Renamed"]);
+        repository.delete(&wallet, |_| Ok(())).unwrap();
         fs::remove_file(repository.directory.join(".vault.lock")).unwrap();
         // Fails if replacement left a temporary file behind.
         fs::remove_dir(repository.directory).unwrap();

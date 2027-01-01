@@ -37,8 +37,8 @@ pub struct ConfigSecurity {
     #[schemars(skip)]
     pub omit_passphrase_on_private_key: bool,
 
-    /// Lock the wallet after this many minutes of inactivity
-    #[schemars(title = "Session Timeout (minutes)", range(min = 1, max = 1440))]
+    /// Lock on device inactivity (macOS) or elapsed time (other platforms). Every session ends within one hour.
+    #[schemars(title = "Session Timeout (minutes)", range(min = 1, max = 60))]
     pub session_inactivity_timeout_mins: u32,
 }
 
