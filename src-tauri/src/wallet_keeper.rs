@@ -9,6 +9,25 @@ pub enum CreationFlow {
     Generation,
 }
 
+/// The caller must explicitly opt into words alone, even during import.
+#[derive(Type, Deserialize, zeroize::ZeroizeOnDrop)]
+pub enum RecoveryMethod {
+    WordsOnly,
+    WithPassphrase(String),
+}
+
+impl RecoveryMethod {
+    fn passphrase(&self) -> Result<&str, String> {
+        match self {
+            Self::WordsOnly => Ok(""),
+            Self::WithPassphrase(value) if value.is_empty() => {
+                Err("Enter the BIP39 passphrase or select recovery words only".into())
+            }
+            Self::WithPassphrase(value) => Ok(value),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WalletKeeper {
     pub repository: persistence::WalletRepository,
@@ -24,10 +43,11 @@ impl WalletKeeper {
         config: Config,
         mnemonic: &str,
         passphrase: &str,
-        recovery_passphrase: &str,
+        recovery_method: &RecoveryMethod,
         name: &str,
         flow: CreationFlow,
     ) -> Result<Wallet, String> {
+        let recovery_passphrase = recovery_method.passphrase()?;
         validate_password(passphrase, recovery_passphrase)?;
         let name = if name.is_empty() {
             self.gen_wallet_default_name()?
@@ -89,10 +109,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_method_requires_an_explicit_variant_and_preserves_spaces() {
+        for invalid in ["null", r#""""#, "{}", r#"{"WithPassphrase":null}"#] {
+            assert!(serde_json::from_str::<RecoveryMethod>(invalid).is_err());
+        }
+        let words: RecoveryMethod = serde_json::from_str(r#""WordsOnly""#).unwrap();
+        assert_eq!(words.passphrase().unwrap(), "");
+        let extra: RecoveryMethod =
+            serde_json::from_str(r#"{"WithPassphrase":" exact value "}"#).unwrap();
+        assert_eq!(extra.passphrase().unwrap(), " exact value ");
+        assert!(
+            RecoveryMethod::WithPassphrase(String::new())
+                .passphrase()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn creation_policy_is_independent_of_recovery_credentials() {
         for flow in [CreationFlow::Generation, CreationFlow::Import] {
-            let result =
-                WalletKeeper::default().create(Config::default(), "", "🔐🔐🔐🔐", "", "test", flow);
+            let result = WalletKeeper::default().create(
+                Config::default(),
+                "",
+                "🔐🔐🔐🔐",
+                &RecoveryMethod::WordsOnly,
+                "test",
+                flow,
+            );
             assert!(result.err().unwrap().contains("vault password"));
         }
         let password = "long vault password";

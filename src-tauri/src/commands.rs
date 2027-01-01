@@ -18,7 +18,7 @@ use crate::{
     repository::{TxQuery, TxRecord, TxRepository},
     session::{SK, Session, SessionRevocation},
     sys::biometric,
-    wallet_keeper::{CreationFlow, WalletKeeper},
+    wallet_keeper::{CreationFlow, RecoveryMethod, WalletKeeper},
     walletconnect::{RelayHost, WalletConnectConfig, WalletConnectConfigChange},
 };
 
@@ -58,7 +58,7 @@ pub async fn validate_address(
 pub async fn create_wallet(
     mnemonic: String,
     passphrase: String,
-    recovery_passphrase: String,
+    recovery_method: RecoveryMethod,
     name: String,
     creation_type: CreationFlow,
     wallet_keeper: tauri::State<'_, WalletKeeper>,
@@ -66,12 +66,11 @@ pub async fn create_wallet(
 ) -> Result<bool, String> {
     let mnemonic = zeroize::Zeroizing::new(mnemonic);
     let passphrase = zeroize::Zeroizing::new(passphrase);
-    let recovery_passphrase = zeroize::Zeroizing::new(recovery_passphrase);
     wallet_keeper.create(
         config.lock().await.clone(),
         &mnemonic,
         &passphrase,
-        &recovery_passphrase,
+        &recovery_method,
         &name,
         creation_type,
     )?;

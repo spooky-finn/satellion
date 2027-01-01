@@ -33,13 +33,8 @@
     <RecoveryWords {flow} />
   {/if}
   <p class="passphrase-help">
-    Use a unique vault password of at least {MIN_PASSPHRASE_LEN} characters. It
-    unlocks this file. Back up your words and any BIP39 passphrase separately.
-    {#if flow.mode === 'import'}
-      Enter the original BIP39 passphrase exactly, or leave it empty if none was
-      used. Older Satellion wallets used the original password unless omission
-      was enabled.
-    {/if}
+    Choose a unique vault password of at least {MIN_PASSPHRASE_LEN} characters.
+    It only unlocks this local file. Changing it keeps your addresses the same.
   </p>
   <PassphraseFields {flow} />
   <button

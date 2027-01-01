@@ -397,6 +397,61 @@ mod tests {
     }
 
     #[test]
+    fn explicit_recovery_survives_reopen_and_import_with_another_vault_password() {
+        use crate::wallet_keeper::{CreationFlow, RecoveryMethod};
+
+        let directory =
+            std::env::temp_dir().join(format!("satellion-setup-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&directory).unwrap();
+        let keeper = WalletKeeper {
+            repository: WalletRepository { directory },
+        };
+        let mut identities = Vec::new();
+        for method in [
+            RecoveryMethod::WordsOnly,
+            RecoveryMethod::WithPassphrase(" extra ".to_string()),
+        ] {
+            let mut config = Config::default();
+            config.security.omit_passphrase_on_private_key =
+                matches!(method, RecoveryMethod::WithPassphrase(_));
+            let name = format!("wallet_{}", identities.len());
+            let wallet = keeper
+                .create(
+                    config.clone(),
+                    crate::mnemonic::TEST_MNEMONIC,
+                    "first fixture password",
+                    &method,
+                    &name,
+                    CreationFlow::Generation,
+                )
+                .unwrap();
+            let expected = wallet.recovery_identity().unwrap();
+            config.security.omit_passphrase_on_private_key =
+                !config.security.omit_passphrase_on_private_key;
+            let reopened = keeper
+                .repository
+                .load(config.clone(), &name, "first fixture password", "")
+                .unwrap();
+            assert!(reopened.recovery_identity().unwrap() == expected);
+            let imported = keeper
+                .create(
+                    config,
+                    crate::mnemonic::TEST_MNEMONIC,
+                    "second fixture password",
+                    &method,
+                    &format!("{name}_import"),
+                    CreationFlow::Import,
+                )
+                .unwrap();
+            assert!(imported.recovery_identity().unwrap() == expected);
+            identities.push(expected);
+        }
+        assert_ne!(identities[0].ethereum, identities[1].ethereum);
+        assert_ne!(identities[0].bitcoin, identities[1].bitcoin);
+        fs::remove_dir_all(keeper.repository.directory).unwrap();
+    }
+
+    #[test]
     fn password_changes_leave_both_accounts_unchanged() {
         for recovery in ["", "abc"] {
             let wallet = Wallet::with_credentials(

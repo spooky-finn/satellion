@@ -21,9 +21,9 @@ async mnemonicWordlist() : Promise<Result<string[], string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async createWallet(mnemonic: string, passphrase: string, recoveryPassphrase: string, name: string, creationType: CreationFlow) : Promise<Result<boolean, string>> {
+async createWallet(mnemonic: string, passphrase: string, recoveryMethod: RecoveryMethod, name: string, creationType: CreationFlow) : Promise<Result<boolean, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("create_wallet", { mnemonic, passphrase, recoveryPassphrase, name, creationType }) };
+    return { status: "ok", data: await TAURI_INVOKE("create_wallet", { mnemonic, passphrase, recoveryMethod, name, creationType }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -243,6 +243,10 @@ export type EthereumUnlock = { accounts: EthereumAccountSummary[]; active_accoun
 export type ListTransactionsRequest = { chain: BlockChain; account_index: number; limit: number | null }
 export type OutPointRef = { tx_id: string; vout: number }
 export type PriceFeedDto = { btc_usd: number; eth_usd: number }
+/**
+ * The caller must explicitly opt into words alone, even during import.
+ */
+export type RecoveryMethod = "WordsOnly" | { WithPassphrase: string }
 export type TorConfig = { 
 /**
  * Route connections through Tor for enhanced privacy

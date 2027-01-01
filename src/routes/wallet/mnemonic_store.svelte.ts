@@ -1,39 +1,57 @@
 import {
   type CreationFlow,
+  type RecoveryMethod,
   commands,
   MIN_PASSPHRASE_LEN,
 } from '../../bindings/index'
 import { notifier } from '../../lib/notifier/notifier.svelte'
 
+type RecoveryChoice = 'WordsOnly' | 'WithPassphrase'
+
 class PassphraseStore {
+  recovery_method = $state<RecoveryChoice | null>(null)
   passphrase = $state<string>('')
   repeat_passphrase = $state<string>('')
   recovery = $state('')
   repeat_recovery = $state('')
 
-  set_passphrase(passphrase: string) {
-    this.passphrase = passphrase
+  choose_recovery(method: RecoveryChoice | null) {
+    this.recovery = ''
+    this.repeat_recovery = ''
+    this.recovery_method = method
   }
 
-  set_repeat_passphrase(repeatPassphrase: string) {
-    this.repeat_passphrase = repeatPassphrase
-  }
-
-  get is_something_entered() {
-    return this.passphrase && this.repeat_passphrase
-  }
-
-  get is_passphrase_matched() {
+  private get validVault() {
     return (
       this.passphrase === this.repeat_passphrase &&
-      Array.from(this.passphrase.trim()).length >= MIN_PASSPHRASE_LEN &&
-      this.passphrase !== this.recovery &&
-      this.recovery === this.repeat_recovery
+      Array.from(this.passphrase.trim()).length >= MIN_PASSPHRASE_LEN
     )
   }
 
+  get credentials(): RecoveryMethod | null {
+    if (!this.validVault) return null
+    if (this.recovery_method === 'WordsOnly') return 'WordsOnly'
+    if (
+      this.recovery_method === 'WithPassphrase' &&
+      this.recovery &&
+      this.recovery !== this.passphrase &&
+      this.recovery === this.repeat_recovery
+    ) {
+      return { WithPassphrase: this.recovery }
+    }
+    return null
+  }
+
+  get is_passphrase_matched() {
+    return this.credentials !== null
+  }
+
   get is_mismatch() {
-    return this.is_something_entered && !this.is_passphrase_matched
+    return Boolean(
+      (this.repeat_passphrase && !this.validVault) ||
+        (this.recovery && this.recovery === this.passphrase) ||
+        (this.repeat_recovery && this.repeat_recovery !== this.recovery),
+    )
   }
 }
 
@@ -106,10 +124,14 @@ export class MnemonicStore {
   }
 
   async createWallet(flow: CreationFlow) {
+    const method = this.passphrase_store.credentials
+    if (!method) {
+      throw Error('Choose a recovery method and confirm your credentials.')
+    }
     const resp = await commands.createWallet(
       this.mnemonic.join(' '),
       this.passphrase_store.passphrase,
-      this.passphrase_store.recovery,
+      method,
       this.wallet_name,
       flow,
     )
