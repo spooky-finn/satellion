@@ -95,6 +95,7 @@ impl Submission<'_> {
         builder: &mut TxBuilder,
         sender: Address,
         sk: &SK,
+        stage: impl FnOnce(B256, &str, AccountIndex) -> Result<(), String>,
     ) -> Result<(B256, (String, AccountIndex)), String> {
         let access = self.access;
         self.submit(
@@ -112,6 +113,7 @@ impl Submission<'_> {
                             ),
                         ))
                     })?;
+                stage(*signed.tx_hash(), &context.0, context.1)?;
                 Ok((builder.provider().clone(), signed, context))
             },
             |_| Ok(()),

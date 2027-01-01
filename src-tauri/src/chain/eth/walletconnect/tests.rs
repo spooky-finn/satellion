@@ -401,20 +401,87 @@ async fn allowance_is_single_use_and_invalidates_an_ordinary_transfer_nonce() {
     assert_eq!(
         submissions
             .submission(&access, None)
-            .submit_transfer(&mut transfer, address, sk)
+            .submit_transfer(&mut transfer, address, sk, |_, _, _| unreachable!())
             .await
             .unwrap_err(),
         "The active account or nonce changed. Estimate the transfer again."
     );
+    transfer
+        .create_transfer(transfer_payload.clone())
+        .await
+        .unwrap();
+    let err = submissions
+        .submission(&access, None)
+        .submit_transfer(
+            &mut transfer,
+            address,
+            sk,
+            |_, _, _| Err("disk full".into()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, "disk full");
+    assert_eq!(
+        provider
+            .get_transaction_count(address)
+            .pending()
+            .await
+            .unwrap(),
+        1
+    );
     transfer.create_transfer(transfer_payload).await.unwrap();
+    use crate::config::BlockChain;
+    use crate::repository::{NewTx, TxDirection, TxQuery, TxRepository, TxStatus};
+    let repo = TxRepository::new(open_recovery_db(":memory:"));
     let (hash, (wallet_name, account)) = submissions
         .submission(&access, None)
-        .submit_transfer(&mut transfer, address, sk)
+        .submit_transfer(&mut transfer, address, sk, |hash, name, index| {
+            let mut tx = NewTx {
+                wallet_name: name.into(),
+                chain: BlockChain::Ethereum,
+                account_index: index as i32,
+                tx_hash: hash.to_string(),
+                direction: TxDirection::Outgoing,
+                status: TxStatus::Uncertain,
+                from_address: Some(address.to_string()),
+                to_address: Some(SPENDER.to_string()),
+                amount: "1000000000000000".into(),
+                fee: None,
+                block_height: None,
+                chain_data: json!({"nonce":1,"token_address":ETH.address.to_string(),"token_symbol":"ETH","token_decimals":18,"gas_limit":"21000","max_fee_per_gas":"1000000000","max_priority_fee_per_gas":"100000000"}),
+                created_at: 1,
+            };
+            repo.stage(tx.clone())?;
+            tx.tx_hash = alloy::primitives::B256::ZERO.to_string();
+            repo.stage(tx)
+        })
         .await
         .unwrap();
     assert_eq!(wallet_name, "test-walletconnect");
     assert_eq!(account, 0);
     provider.anvil_mine(Some(1), None).await.unwrap();
+    crate::eth::commands::reconcile_receipts(&provider, &repo, &wallet_name, 0, address)
+        .await
+        .unwrap();
+    let history = repo
+        .list(&TxQuery {
+            wallet_name,
+            account_index: 0,
+            chain: BlockChain::Ethereum,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    for row in history {
+        assert_eq!(
+            row.status,
+            if row.tx_hash == hash.to_string() {
+                TxStatus::Confirmed
+            } else {
+                TxStatus::Replaced
+            }
+        );
+    }
     assert!(
         provider
             .get_transaction_receipt(hash)

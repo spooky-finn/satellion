@@ -71,6 +71,7 @@ pub async fn get_wallet_balance(
     address: String,
     provider: tauri::State<'_, DynProvider>,
     erc20_retriever: tauri::State<'_, Erc20Retriever>,
+    tx_repository: tauri::State<'_, TxRepository>,
     sk: tauri::State<'_, SK>,
 ) -> Result<WalletBalance, String> {
     let mut sk = sk.lock().await;
@@ -108,10 +109,96 @@ pub async fn get_wallet_balance(
     });
 
     wallet.persist()?;
+    let name = wallet.name.clone();
+    let account = wallet.eth.active_account as i32;
+    let access = sk.unexpired_session()?.access().clone();
+    drop(sk);
+    // Receipt checks are best-effort and must not hold the wallet lock.
+    tokio::select! {
+        biased;
+        _ = access.cancelled() => return Err("Wallet locked".into()),
+        result = tokio::time::timeout(std::time::Duration::from_secs(2),
+            reconcile_receipts(provider, &tx_repository, &name, account, address)) => {
+                if !matches!(result, Ok(Ok(()))) {
+                    tracing::warn!("Some transaction receipts remain unresolved");
+                }
+            }
+    }
     Ok(WalletBalance {
         wei: wei_balance.to_string(),
         tokens: token_balances,
     })
+}
+
+/// Reconcile positive evidence only. Absence is not proof a payment failed.
+/// A mined receipt (including a revert) consumes the sender's nonce.
+pub(super) async fn reconcile_receipts(
+    provider: &DynProvider,
+    repo: &TxRepository,
+    wallet: &str,
+    account: i32,
+    address: alloy::primitives::Address,
+) -> Result<(), String> {
+    use futures::StreamExt;
+    let sender = address.to_string();
+    let rows = repo.unresolved(wallet, BlockChain::Ethereum, account)?;
+    let pending: Vec<_> = rows
+        .iter()
+        .filter(|row| row.from_address.as_deref() == Some(&sender))
+        .filter_map(|row| {
+            Some((
+                row.tx_hash.parse::<alloy::primitives::B256>().ok()?,
+                serde_json::from_str::<EthChainData>(&row.chain_data)
+                    .ok()?
+                    .nonce,
+            ))
+        })
+        .collect();
+    let mut checks = futures::stream::iter(pending.iter().copied())
+        .map(|(hash, nonce)| async move {
+            let receipt = provider.get_transaction_receipt(hash).await.ok()??;
+            if receipt.transaction_hash != hash
+                || receipt.from != address
+                || receipt.block_hash.is_none()
+            {
+                return None;
+            }
+            let height = i64::try_from(receipt.block_number?).ok()?;
+            Some((hash, nonce, height, receipt.status()))
+        })
+        .buffer_unordered(4);
+    while let Some(observation) = checks.next().await {
+        let Some((hash, nonce, height, success)) = observation else {
+            continue;
+        };
+        let status = if success {
+            TxStatus::Confirmed
+        } else {
+            TxStatus::Failed
+        };
+        repo.update_status(
+            wallet,
+            BlockChain::Ethereum,
+            &hash.to_string(),
+            status,
+            Some(height),
+            Some(utils::now() as i64),
+        )?;
+        for (other, _) in pending
+            .iter()
+            .filter(|(other, n)| *other != hash && *n == nonce)
+        {
+            repo.update_status(
+                wallet,
+                BlockChain::Ethereum,
+                &other.to_string(),
+                TxStatus::Replaced,
+                None,
+                None,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[specta]
@@ -193,8 +280,20 @@ pub async fn execute_transfer(
     tx_repository: tauri::State<'_, TxRepository>,
 ) -> Result<String, String> {
     let mut builder = builder.try_lock().map_err(|e| e.to_string())?;
-    let (meta, details) = builder.review_pending()?;
-    let access = sk.lock().await.unexpired_session()?.access().clone();
+    let (meta, mut details) = builder.review_pending()?;
+    let access = {
+        let mut keeper = sk.lock().await;
+        let session = keeper.unexpired_session()?;
+        tx_repository.warn_on_retry(
+            &mut details,
+            &session.wallet.name,
+            BlockChain::Ethereum,
+            session.wallet.eth.active_account as i32,
+            Some(&meta.recipient.to_string()),
+            meta.amount.to_string(),
+        )?;
+        session.access().clone()
+    };
     let action = if meta.token.address == ETH.address {
         "Send ETH"
     } else {
@@ -218,39 +317,47 @@ pub async fn execute_transfer(
             return Err(error);
         }
     }
-    let (hash, (wallet_name, account)) = submissions
+    let (hash, (wallet_name, _)) = submissions
         .submission(&access, None)
-        .submit_transfer(&mut builder, meta.sender, &sk)
+        .submit_transfer(
+            &mut builder,
+            meta.sender,
+            &sk,
+            |hash, wallet_name, account| {
+                let chain_data = EthChainData {
+                    nonce: meta.nonce,
+                    token_address: meta.token.address.to_string(),
+                    token_symbol: meta.token.symbol.clone(),
+                    token_decimals: meta.token.decimals,
+                    amount_base_units: meta.amount.to_string(),
+                    max_fee_per_gas: meta.max_fee_per_gas.to_string(),
+                    max_priority_fee_per_gas: meta.max_priority_fee_per_gas.to_string(),
+                    gas_limit: meta.gas_limit.to_string(),
+                };
+                let fee_wei = u128::from(meta.gas_limit)
+                    .checked_mul(meta.max_fee_per_gas)
+                    .ok_or("Fee overflow")?;
+                tx_repository.stage(NewTx {
+                    wallet_name: wallet_name.to_owned(),
+                    chain: BlockChain::Ethereum,
+                    account_index: account as i32,
+                    tx_hash: hash.to_string(),
+                    direction: TxDirection::Outgoing,
+                    status: TxStatus::Uncertain,
+                    from_address: Some(meta.sender.to_string()),
+                    to_address: Some(meta.recipient.to_string()),
+                    amount: meta.amount.to_string(),
+                    fee: Some(fee_wei.to_string()),
+                    block_height: None,
+                    chain_data: serde_json::to_value(chain_data)
+                        .map_err(|_| "Cannot encode Ethereum history")?,
+                    created_at: utils::now() as i64,
+                })
+            },
+        )
         .await?;
     let hash_str = hash.to_string();
-
-    let chain_data = EthChainData {
-        nonce: meta.nonce,
-        token_address: meta.token.address.to_string(),
-        token_symbol: meta.token.symbol.clone(),
-        token_decimals: meta.token.decimals,
-        amount_base_units: meta.amount.to_string(),
-        max_fee_per_gas: meta.max_fee_per_gas.to_string(),
-        max_priority_fee_per_gas: meta.max_priority_fee_per_gas.to_string(),
-        gas_limit: meta.gas_limit.to_string(),
-    };
-    let fee_wei = u128::from(meta.gas_limit).saturating_mul(meta.max_fee_per_gas);
-    let _ = tx_repository.insert(NewTx {
-        wallet_name,
-        chain: BlockChain::Ethereum,
-        account_index: account as i32,
-        tx_hash: hash_str.clone(),
-        direction: TxDirection::Outgoing,
-        status: TxStatus::Pending,
-        from_address: Some(meta.sender.to_string()),
-        to_address: Some(meta.recipient.to_string()),
-        amount: meta.amount.try_into().unwrap_or(i64::MAX),
-        fee: Some(fee_wei.min(i32::MAX as u128) as i32),
-        block_height: None,
-        chain_data: serde_json::to_value(chain_data).unwrap_or_default(),
-        created_at: utils::now() as i64,
-    });
-
+    tx_repository.accepted(&wallet_name, BlockChain::Ethereum, &hash_str);
     Ok(hash_str)
 }
 

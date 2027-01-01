@@ -10,8 +10,8 @@ diesel::table! {
         status -> Text,
         from_address -> Nullable<Text>,
         to_address -> Nullable<Text>,
-        amount -> BigInt,
-        fee -> Nullable<Integer>,
+        amount -> Text,
+        fee -> Nullable<Text>,
         block_height -> Nullable<BigInt>,
         chain_data -> Text,
         created_at -> BigInt,
@@ -28,5 +28,15 @@ diesel::table! {
         nonce -> Text,
         accepted -> Bool,
         published -> Bool,
+    }
+}
+
+diesel::table! {
+    transaction_events (id) {
+        id -> Integer,
+        source -> Text,
+        tx_hash -> Text,
+        event -> Text,
+        recorded_at -> BigInt,
     }
 }
