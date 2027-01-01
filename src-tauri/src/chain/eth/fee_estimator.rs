@@ -78,7 +78,10 @@ impl FeeEstimator {
         );
         let fee_history = fee_history.map_err(|e| e.to_string())?;
         let base_estimator = base_estimator.map_err(|e| e.to_string())?;
-        let base_fee = base_estimator.max_fee_per_gas - base_estimator.max_priority_fee_per_gas;
+        let base_fee = base_estimator
+            .max_fee_per_gas
+            .checked_sub(base_estimator.max_priority_fee_per_gas)
+            .ok_or("Invalid RPC fee estimate")?;
 
         let minimal_priority_fee =
             self.extract_percentile_fee(&fee_history, FeePercentile::Minimal)?;

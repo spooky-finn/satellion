@@ -275,8 +275,9 @@ impl TxBuilder {
         } else {
             format!("\nToken contract: {}", target.to_checksum(None))
         };
+        let envelope = crate::chain::spend_policy::ethereum_details(tx)?;
         let details = format!(
-            "Send: {display_amount} {asset}\nTo: {}{contract}\nExecution fee cap: {fee} ETH\nNetwork chain ID: {chain}\nFrom: {}",
+            "Send: {display_amount} {asset}\nTo: {}{contract}\nExecution fee cap: {fee} ETH\nNetwork chain ID: {chain}\n{envelope}\nFrom: {}",
             recipient.to_checksum(None),
             sender.to_checksum(None),
         );
@@ -310,6 +311,7 @@ impl TxBuilder {
         }
 
         let mut tx_eip1559 = tx.build_1559().map_err(|e| e.to_string())?;
+        crate::chain::spend_policy::ethereum(&tx_eip1559)?;
         let signature = signer
             .sign_transaction_sync(&mut tx_eip1559)
             .map_err(|e| format!("Failed to sign transaction: {e}"))?;

@@ -31,6 +31,9 @@ pub struct BuildCpfpParams<'a> {
 /// package-aware miners will mine the parent to collect this child fee even
 /// if the parent's own rate is below the next-block clearing rate.
 pub fn build_cpfp_psbt(p: &BuildCpfpParams) -> Result<BuildTxResult, String> {
+    if !p.target_fee_rate_sat_vb.is_finite() || p.target_fee_rate_sat_vb <= 0.0 {
+        return Err("Invalid child fee rate".into());
+    }
     let child_utxos: Vec<&Utxo> = p
         .account
         .utxo_set
@@ -46,7 +49,10 @@ pub fn build_cpfp_psbt(p: &BuildCpfpParams) -> Result<BuildTxResult, String> {
         );
     }
 
-    let total_input: u64 = child_utxos.iter().map(|u| u.output.value.to_sat()).sum();
+    let total_input = child_utxos
+        .iter()
+        .try_fold(0u64, |total, u| total.checked_add(u.output.value.to_sat()))
+        .ok_or("Invalid input total")?;
     let input_count = child_utxos.len();
     let estimated_vbytes = estimate_taproot_vbytes(input_count, 1);
     let fee: u64 = (estimated_vbytes as f64 * p.target_fee_rate_sat_vb).ceil() as u64;
@@ -70,6 +76,15 @@ pub fn build_cpfp_psbt(p: &BuildCpfpParams) -> Result<BuildTxResult, String> {
         .derive(p.xpriv)
         .map_err(|e| format!("failed to derive change key: {e}"))?;
 
+    if output_value
+        < change_child_key
+            .taproot_address
+            .script_pubkey()
+            .minimal_non_dust()
+            .to_sat()
+    {
+        return Err("Child fee would leave a dust output".into());
+    }
     let input: Vec<TxIn> = child_utxos
         .iter()
         .map(|utxo| TxIn {
