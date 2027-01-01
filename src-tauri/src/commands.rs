@@ -24,7 +24,7 @@ use crate::{
 
 #[specta]
 #[tauri::command]
-#[tracing::instrument(name = "generate_mnemonic", skip_all, err)]
+#[tracing::instrument(name = "generate_mnemonic", skip_all)]
 pub async fn generate_mnemonic() -> Result<String, String> {
     mnemonic::new()
 }
@@ -54,7 +54,7 @@ pub async fn validate_address(
 
 #[specta]
 #[tauri::command]
-#[tracing::instrument(name = "create_wallet", skip_all, err)]
+#[tracing::instrument(name = "create_wallet", skip_all)]
 pub async fn create_wallet(
     mnemonic: String,
     passphrase: String,
@@ -227,7 +227,7 @@ async fn do_unlock(
 
 #[specta]
 #[tauri::command]
-#[tracing::instrument(name = "unlock_wallet", skip_all, err)]
+#[tracing::instrument(name = "unlock_wallet", skip_all)]
 pub async fn unlock_wallet(
     wallet_name: String,
     mut passphrase: String,
@@ -265,7 +265,7 @@ pub async fn lock_wallet(
 
 #[specta]
 #[tauri::command]
-#[tracing::instrument(name = "unlock_wallet_with_biometric", skip_all, err)]
+#[tracing::instrument(name = "unlock_wallet_with_biometric", skip_all)]
 pub async fn unlock_wallet_with_biometric(
     wallet_name: String,
     wallet_keeper: tauri::State<'_, WalletKeeper>,

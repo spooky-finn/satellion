@@ -28,13 +28,18 @@ impl Throttler {
 }
 
 pub mod tracing {
+    #[cfg(debug_assertions)]
     use std::fmt;
 
-    use tracing_subscriber::{EnvFilter, FmtSubscriber, fmt::time::FormatTime};
+    #[cfg(debug_assertions)]
+    use tracing_subscriber::fmt::time::FormatTime;
+    use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
     pub fn init() {
+        #[cfg(debug_assertions)]
         struct LocalTimeOnly;
 
+        #[cfg(debug_assertions)]
         impl FormatTime for LocalTimeOnly {
             fn format_time(
                 &self,
@@ -66,7 +71,18 @@ pub mod tracing {
 
             let app = crate::sys::paths::logs_dir();
             std::fs::create_dir_all(&app).expect("failed to create logs directory");
-            let file_appender = RollingFileAppender::new(Rotation::NEVER, app, "satellion.log");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o700))
+                    .expect("failed to restrict logs directory");
+            }
+            let file_appender = RollingFileAppender::builder()
+                .rotation(Rotation::DAILY)
+                .filename_prefix("satellion-events")
+                .max_log_files(7)
+                .build(app)
+                .expect("failed to initialize logging");
 
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
             // Leak the guard to keep the writer alive for the app lifetime
