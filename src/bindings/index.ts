@@ -101,9 +101,9 @@ async renameWallet(newName: string) : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async forgetWallet(walletName: string) : Promise<Result<null, string>> {
+async forgetWallet(password: string) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("forget_wallet", { walletName }) };
+    return { status: "ok", data: await TAURI_INVOKE("forget_wallet", { password }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

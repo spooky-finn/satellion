@@ -19,8 +19,8 @@ export class Wallet {
     this.btc.init(unlock.bitcoin)
   }
 
-  async forget(name: string) {
-    await commands.forgetWallet(name).then(unwrap_result)
+  async forget(password: string) {
+    await commands.forgetWallet(password).then(unwrap_result)
   }
 
   /** Replace chain models so pending requests can only update discarded state. */

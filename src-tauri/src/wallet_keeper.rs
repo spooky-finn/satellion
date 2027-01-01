@@ -46,7 +46,7 @@ impl WalletKeeper {
             recovery_passphrase.to_string(),
             birth_date,
         )?;
-        self.repository.save(&wallet)?;
+        self.repository.create(&wallet)?;
         Ok(wallet)
     }
 

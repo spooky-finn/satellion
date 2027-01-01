@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, fs, io, path::PathBuf, sync::Arc};
 
+use alloy::primitives::keccak256;
 use serde::{Deserialize, Serialize};
 use walletconnect_core::SavedConnections;
 use zeroize::Zeroize;
@@ -7,7 +8,10 @@ use zeroize::Zeroize;
 use crate::{
     config::{Config, constants::BlockChain},
     encryptor::{self, Envelope},
-    sys::{fs::atomic_write, paths},
+    sys::{
+        fs::{atomic_write, create_private},
+        paths,
+    },
     wallet::{RecoveryIdentity, Wallet, WalletSecret},
     wallet_keeper::WalletKeeper,
 };
@@ -20,6 +24,8 @@ pub struct ChainSet {
 
 #[derive(Serialize, Deserialize)]
 pub struct WalletEntity {
+    #[serde(default)]
+    vault_id: Option<[u8; 16]>,
     pub name: String,
     // A v1 reader must reject v2 rather than derive the wrong wallet using the vault password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +72,8 @@ impl WalletEntity {
         };
         let secret = WalletSecret::new(words, passphrase.to_owned(), recovery);
         let wallet = Wallet {
+            vault_id: self.vault_id.unwrap_or_else(rand::random),
+            revision: Default::default(),
             keeper: WalletKeeper::default(),
             name: self.name.clone(),
             btc: crate::chain::btc::BitcoinWallet::from_dto(
@@ -98,6 +106,7 @@ impl WalletEntity {
         }
         Ok(WalletEntity {
             identity: Some(wallet.recovery_identity()?),
+            vault_id: Some(wallet.vault_id),
             name: wallet.name.clone(),
             mnemonic: None,
             recovery_words: Some(wallet.btc.with_secret(|s| s.mnemonic.clone())),
@@ -137,11 +146,14 @@ impl WalletRepository {
         passphrase: &str,
         known_address: &str,
     ) -> Result<Wallet, String> {
-        let data = self
-            .get(wallet_name)
-            .map_err(|e| format!("Could not load wallet from disk: {}", e))?;
+        let raw = fs::read(self.get_file_path(wallet_name)).map_err(|e| e.to_string())?;
+        let data: Envelope = serde_json::from_slice(&raw).map_err(|_| "Invalid vault file")?;
         let decrypted_json = encryptor::decrypt(&data, passphrase.as_bytes())?;
         let mut wallet = Self::recover(&decrypted_json, config, passphrase, known_address)?;
+        if self.get_file_path(&wallet.name) != self.get_file_path(wallet_name) {
+            return Err("Vault filename differs from its authenticated name".into());
+        }
+        wallet.revision = std::sync::Mutex::new(Some(keccak256(&raw)));
         wallet.keeper.repository = self.clone();
         Ok(wallet)
     }
@@ -175,7 +187,7 @@ impl WalletRepository {
         Err("Legacy wallet requires a known account 0 ETH or primary Taproot address. Check an independent backup or receiving record.".into())
     }
 
-    pub fn save(&self, wallet: &Wallet) -> Result<(), String> {
+    fn encode(wallet: &Wallet) -> Result<Vec<u8>, String> {
         let persisted_wallet = WalletEntity::from_model(wallet)?;
         let json = serde_json::to_string(&persisted_wallet)
             .map_err(|e| format!("Could not serialize wallet: {}", e))?;
@@ -186,32 +198,105 @@ impl WalletRepository {
                 persisted_wallet.version,
             )
         })?;
-        self.insert(&wallet.name, ciphertext)
-            .map_err(|e| format!("fail to save wallet on disk {}", e))?;
+        serde_json::to_vec(&ciphertext).map_err(|e| e.to_string())
+    }
+
+    // Cooperating desktop instances serialize all namespace changes. A stale
+    // session cannot overwrite a newly created vault, even with the same name.
+    fn lock(&self) -> Result<fs::File, String> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.directory.join(".vault.lock"))
+            .map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|_| "Another vault operation is in progress")?;
+        Ok(lock)
+    }
+
+    fn current(&self, wallet: &Wallet) -> Result<Vec<u8>, String> {
+        let raw = fs::read(self.get_file_path(&wallet.name)).map_err(|e| e.to_string())?;
+        if *wallet.revision.lock().unwrap() != Some(keccak256(&raw)) {
+            return Err("The vault changed on disk. Unlock again before continuing.".into());
+        }
+        Ok(raw)
+    }
+
+    // Recheck the encrypted file at the same KDF cost as a normal unlock.
+    pub(crate) fn authenticate(&self, wallet: &Wallet, password: &str) -> Result<(), String> {
+        let raw = self.current(wallet)?;
+        let data: Envelope = serde_json::from_slice(&raw).map_err(|_| "Invalid vault file")?;
+        let _plaintext = zeroize::Zeroizing::new(encryptor::decrypt(&data, password.as_bytes())?);
+        Ok(())
+    }
+
+    fn valid_name(&self, name: &str) -> Result<(), String> {
+        if self.sanitize_filename(name).is_empty()
+            || name.chars().any(char::is_control)
+            || name.len() > 128
+        {
+            return Err(
+                "Choose a short wallet name with letters or numbers and no control characters"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn create(&self, wallet: &Wallet) -> Result<(), String> {
+        self.valid_name(&wallet.name)?;
+        let bytes = Self::encode(wallet)?;
+        let _lock = self.lock()?;
+        create_private(&self.get_file_path(&wallet.name), &bytes)
+            .map_err(|e| format!("Could not create vault without overwriting another file: {e}"))?;
+        *wallet.revision.lock().unwrap() = Some(keccak256(&bytes));
+        Ok(())
+    }
+
+    pub fn save(&self, wallet: &Wallet) -> Result<(), String> {
+        let bytes = Self::encode(wallet)?;
+        let _lock = self.lock()?;
+        self.current(wallet)?;
+        atomic_write(&self.get_file_path(&wallet.name), &bytes).map_err(|e| e.to_string())?;
+        *wallet.revision.lock().unwrap() = Some(keccak256(&bytes));
         Ok(())
     }
 
     pub fn rename(&self, wallet: &mut Wallet, new_name: &str) -> Result<(), String> {
-        let new_name = new_name.trim().to_string();
-        if new_name.is_empty() {
-            return Err("Wallet name cannot be empty".to_string());
+        let new_name = new_name.trim();
+        self.valid_name(new_name)?;
+        let _lock = self.lock()?;
+        self.current(wallet)?;
+        let old = self.get_file_path(&wallet.name);
+        let new = self.get_file_path(new_name);
+        let original = std::mem::replace(&mut wallet.name, new_name.to_owned());
+        let result = (|| {
+            let bytes = Self::encode(wallet)?;
+            if old == new {
+                atomic_write(&new, &bytes).map_err(|e| e.to_string())?;
+            } else {
+                create_private(&new, &bytes).map_err(|e| e.to_string())?;
+                if let Err(error) = fs::remove_file(&old) {
+                    fs::remove_file(&new)
+                        .map_err(|_| "Rename failed. Both copies retained. Check your backups.")?;
+                    return Err(error.to_string());
+                }
+            }
+            *wallet.revision.lock().unwrap() = Some(keccak256(&bytes));
+            Ok(())
+        })();
+        if result.is_err() {
+            wallet.name = original;
         }
+        result
+    }
 
-        let old_name = wallet.name.clone();
-        let old_sanitized = self.sanitize_filename(&old_name);
-        let new_sanitized = self.sanitize_filename(&new_name);
-
-        if old_sanitized != new_sanitized && self.get_file_path(&new_name).exists() {
-            return Err(format!("A wallet named '{}' already exists", new_name));
-        }
-
-        wallet.name = new_name;
-        self.save(wallet)?;
-
-        if old_sanitized != new_sanitized {
-            self.delete(&old_name).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+    pub(crate) fn delete(&self, wallet: &Wallet) -> Result<(), String> {
+        let _lock = self.lock()?;
+        self.current(wallet)?;
+        fs::remove_file(self.get_file_path(&wallet.name)).map_err(|e| e.to_string())
     }
 
     pub fn ls(&self) -> io::Result<Vec<String>> {
@@ -232,23 +317,6 @@ impl WalletRepository {
         }
         wallet_names.sort();
         Ok(wallet_names)
-    }
-
-    fn insert(&self, wallet_name: &str, data: Envelope) -> io::Result<()> {
-        let content =
-            serde_json::to_vec(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        atomic_write(&self.get_file_path(wallet_name), &content)
-    }
-
-    fn get(&self, wallet_name: &str) -> io::Result<Envelope> {
-        let content = fs::read_to_string(self.get_file_path(wallet_name))?;
-        let data = serde_json::from_str::<Envelope>(&content)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Ok(data)
-    }
-
-    pub fn delete(&self, wallet_name: &str) -> io::Result<()> {
-        fs::remove_file(self.get_file_path(wallet_name))
     }
 
     /// Get the file path for a wallet with the given name
@@ -359,7 +427,14 @@ mod tests {
             None,
         )
         .unwrap();
-        repository.save(&wallet).unwrap();
+        repository.create(&wallet).unwrap();
+        let stale = repository
+            .load(config.clone(), "Wallet_1", "1111", "")
+            .unwrap();
+        assert_eq!(stale.vault_id, wallet.vault_id);
+        repository.authenticate(&wallet, "1111").unwrap();
+        assert!(repository.authenticate(&wallet, "wrong").is_err());
+        assert!(repository.create(&stale).is_err());
         wallet.birth_date = Some(42);
         repository.save(&wallet).unwrap();
         assert_eq!(repository.ls().unwrap(), ["Wallet_1"]);
@@ -368,7 +443,18 @@ mod tests {
         loaded
             .btc
             .with_secret(|secret| assert_eq!(secret.mnemonic, mnemonic));
-        repository.delete(&wallet.name).unwrap();
+        assert!(repository.delete(&stale).is_err());
+        assert!(repository.save(&stale).is_err());
+        repository.rename(&mut wallet, "Renamed").unwrap();
+        assert_eq!(
+            repository
+                .load(Config::default(), "Renamed", "1111", "")
+                .unwrap()
+                .vault_id,
+            wallet.vault_id
+        );
+        repository.delete(&wallet).unwrap();
+        fs::remove_file(repository.directory.join(".vault.lock")).unwrap();
         // Fails if replacement left a temporary file behind.
         fs::remove_dir(repository.directory).unwrap();
     }
