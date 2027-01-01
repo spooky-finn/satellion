@@ -6,7 +6,13 @@ fn home() -> PathBuf {
 }
 
 fn data_dir() -> PathBuf {
-    home().join(".satellion")
+    // A development WebView and its tooling must never implicitly open a
+    // release vault, restore its sessions or reuse its network configuration.
+    home().join(if cfg!(any(debug_assertions, test)) {
+        ".satellion-dev"
+    } else {
+        ".satellion"
+    })
 }
 
 pub(crate) fn ensure_data_dir() -> io::Result<()> {
@@ -36,4 +42,18 @@ pub(crate) fn logs_dir() -> PathBuf {
 
 pub(crate) fn anvil_bin() -> PathBuf {
     home().join(".foundry/bin/anvil")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn developer_state_is_separate_from_release_wallets() {
+        let development = home().join(".satellion-dev");
+        for path in [config_file(), database(), wallets_dir()] {
+            assert!(path.starts_with(&development));
+            assert!(!path.starts_with(home().join(".satellion")));
+        }
+    }
 }
