@@ -8,11 +8,11 @@
 </script>
 
 <label class="field"
-  ><span class="sr-only">Passphrase</span>
+  ><span class="sr-only">Vault password</span>
   <input
     class="input wallet-field"
     type="password"
-    placeholder="Passphrase"
+    placeholder="Vault password"
     autocomplete="new-password"
     bind:value={m.passphrase_store.passphrase}
     minlength={MIN_PASSPHRASE_LEN}
@@ -26,20 +26,43 @@
   ><span>Language: {flow.keyboardLang || 'unknown'}</span>
 </div>
 <label class="field"
-  ><span class="sr-only">Repeat passphrase</span>
+  ><span class="sr-only">Repeat vault password</span>
   <input
     class="input wallet-field"
     type="password"
-    placeholder="Repeat passphrase"
+    placeholder="Repeat vault password"
     autocomplete="new-password"
     bind:value={m.passphrase_store.repeat_passphrase}
     disabled={flow.busy}
     required
   ></label
 >
+<label class="field">
+  <span>BIP39 passphrase (optional)</span>
+  <input
+    type="password"
+    class="input wallet-field"
+    autocomplete="off"
+    disabled={flow.busy}
+    bind:value={m.passphrase_store.recovery}
+  >
+</label>
+{#if m.passphrase_store.recovery || m.passphrase_store.repeat_recovery}
+  <label class="field">
+    <span>Repeat BIP39 passphrase</span>
+    <input
+      type="password"
+      class="input wallet-field"
+      autocomplete="off"
+      disabled={flow.busy}
+      bind:value={m.passphrase_store.repeat_recovery}
+    >
+  </label>
+{/if}
 {#if m.passphrase_store.is_mismatch}
   <p class="error" role="alert">
-    Passphrases must match and meet the minimum length.
+    Check the password length and both confirmations. Use a separate vault
+    password.
   </p>
 {/if}
 

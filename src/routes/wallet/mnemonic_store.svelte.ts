@@ -8,6 +8,8 @@ import { notifier } from '../../lib/notifier/notifier.svelte'
 class PassphraseStore {
   passphrase = $state<string>('')
   repeat_passphrase = $state<string>('')
+  recovery = $state('')
+  repeat_recovery = $state('')
 
   set_passphrase(passphrase: string) {
     this.passphrase = passphrase
@@ -24,7 +26,9 @@ class PassphraseStore {
   get is_passphrase_matched() {
     return (
       this.passphrase === this.repeat_passphrase &&
-      this.passphrase.length >= MIN_PASSPHRASE_LEN
+      Array.from(this.passphrase.trim()).length >= MIN_PASSPHRASE_LEN &&
+      this.passphrase !== this.recovery &&
+      this.recovery === this.repeat_recovery
     )
   }
 
@@ -105,6 +109,7 @@ export class MnemonicStore {
     const resp = await commands.createWallet(
       this.mnemonic.join(' '),
       this.passphrase_store.passphrase,
+      this.passphrase_store.recovery,
       this.wallet_name,
       flow,
     )

@@ -9,7 +9,7 @@ use zeroize::Zeroize;
 use crate::{
     chain::btc,
     chain_trait::AccountIndex,
-    config::{BlockChain, Config, constants},
+    config::{BlockChain, Config},
     eth::{
         self, PriceFeed,
         constants::{BTC_USD_PRICE_FEED, ETH_USD_PRICE_FEED},
@@ -56,30 +56,26 @@ pub async fn validate_address(
 #[tauri::command]
 #[tracing::instrument(name = "create_wallet", skip_all, err)]
 pub async fn create_wallet(
-    mut mnemonic: String,
-    mut passphrase: String,
+    mnemonic: String,
+    passphrase: String,
+    recovery_passphrase: String,
     name: String,
     creation_type: CreationFlow,
     wallet_keeper: tauri::State<'_, WalletKeeper>,
     config: tauri::State<'_, Mutex<Config>>,
 ) -> Result<bool, String> {
-    if creation_type == CreationFlow::Generation && passphrase.len() < constants::MIN_PASSPHRASE_LEN
-    {
-        return Err(format!(
-            "Passphrase must contain at least {} characters",
-            constants::MIN_PASSPHRASE_LEN
-        ));
-    }
+    let mnemonic = zeroize::Zeroizing::new(mnemonic);
+    let passphrase = zeroize::Zeroizing::new(passphrase);
+    let recovery_passphrase = zeroize::Zeroizing::new(recovery_passphrase);
     wallet_keeper.create(
         config.lock().await.clone(),
         &mnemonic,
         &passphrase,
+        &recovery_passphrase,
         &name,
         creation_type,
     )?;
 
-    mnemonic.zeroize();
-    passphrase.zeroize();
     Ok(true)
 }
 

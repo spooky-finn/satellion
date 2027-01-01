@@ -83,7 +83,7 @@ impl EthereumWallet {
             .phrase(&secret.mnemonic)
             .derivation_path(format!("m/44'/60'/{}'/0/0", account))
             .unwrap()
-            .password(self.config.xprk_passphrase(&secret.passphrase))
+            .password(&secret.recovery_passphrase)
             .build()
             .map_err(|e| format!("fail to derive eth signer: {}", e))
             .map(|signer| Prk { signer })
@@ -219,7 +219,7 @@ mod tests {
     fn new_wallet() -> EthereumWallet {
         EthereumWallet::new(
             Config::default(),
-            WalletSecret::new(MNEMONIC.to_string(), String::new()),
+            WalletSecret::new(MNEMONIC.to_string(), String::new(), String::new()),
         )
     }
 

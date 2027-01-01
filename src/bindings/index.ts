@@ -21,9 +21,9 @@ async mnemonicWordlist() : Promise<Result<string[], string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async createWallet(mnemonic: string, passphrase: string, name: string, creationType: CreationFlow) : Promise<Result<boolean, string>> {
+async createWallet(mnemonic: string, passphrase: string, recoveryPassphrase: string, name: string, creationType: CreationFlow) : Promise<Result<boolean, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("create_wallet", { mnemonic, passphrase, name, creationType }) };
+    return { status: "ok", data: await TAURI_INVOKE("create_wallet", { mnemonic, passphrase, recoveryPassphrase, name, creationType }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -197,7 +197,7 @@ async listTransactions(req: ListTransactionsRequest) : Promise<Result<TxRecord[]
 
 /** user-defined constants **/
 
-export const MIN_PASSPHRASE_LEN = 4 as const;
+export const MIN_PASSPHRASE_LEN = 15 as const;
 
 /** user-defined types **/
 

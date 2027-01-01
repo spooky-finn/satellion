@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-pub const MIN_PASSPHRASE_LEN: usize = 4;
+pub const MIN_PASSPHRASE_LEN: usize = 15;
 
 #[derive(Type, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockChain {
