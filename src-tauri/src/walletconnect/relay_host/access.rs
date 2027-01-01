@@ -78,6 +78,10 @@ impl RelayAccess {
                 .await;
         }
 
+        if matches!(command, RelayCommand::Approve { .. }) {
+            WalletConnectConfig::enabled(config)?;
+            return self.with_session(config, sk, |_, _| send(command)).await;
+        }
         let Some(publication) = command.publication()? else {
             return send(command);
         };

@@ -45,7 +45,10 @@ pub async fn walletconnect_authorize(
     grant.permissions(&POLICY)?;
 
     let topic = grant.topic.clone();
-    let (access, storage) = hosts.take_checkpoint(&topic).await?;
+    let (access, origin, storage) = hosts.take_checkpoint(&topic).await?;
+    if grant.verified_origin()? != origin {
+        return Err("WalletConnect grant origin differs from approved proposal".into());
+    }
     access
         .with_session(&config, &sk, |session, scope| {
             let grant = POLICY
@@ -92,10 +95,12 @@ pub async fn walletconnect_disconnect(
 #[tauri::command]
 pub async fn walletconnect_prepare(
     request: WalletConnectRequest,
+    hosts: State<'_, RelayHost>,
     db: State<'_, Pool>,
     config: State<'_, Mutex<Config>>,
     sk: State<'_, SK>,
 ) -> Result<WalletConnectReview, String> {
+    hosts.take_request(&request).await?;
     ethereum::prepare_request(&request, &config, &sk, &db).await
 }
 

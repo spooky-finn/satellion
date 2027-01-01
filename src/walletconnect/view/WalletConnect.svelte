@@ -146,7 +146,7 @@
         disabled={review_busy || (!!request && !request.review)}
         onclick={() => decide(true)}
       >
-        {request ? 'Review in system dialog' : 'Connect'}
+        Review in system dialog
       </button>
     </div>
   {/if}

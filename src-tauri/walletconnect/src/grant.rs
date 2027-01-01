@@ -37,9 +37,24 @@ pub struct Policy {
 }
 
 impl WalletConnectGrant {
+    pub fn verified_origin(&self) -> Result<String, String> {
+        let origin = self.origin.as_deref().and_then(normalized_origin);
+        if origin.is_none()
+            || self
+                .sdk_verified_origin
+                .as_deref()
+                .and_then(normalized_origin)
+                != origin
+        {
+            return Err("WalletConnect requires a matching verified HTTPS domain".into());
+        }
+        Ok(origin.unwrap())
+    }
+
     /// Never silently narrow a multichain grant: the peer still holds the
     /// originally negotiated session and must pair again for mainnet only.
     pub fn permissions(&self, policy: &Policy) -> Result<&WalletConnectChainGrant, String> {
+        self.verified_origin()?;
         let [chain] = self.chains.as_slice() else {
             return Err("Expected a single WalletConnect chain grant".into());
         };
@@ -101,7 +116,7 @@ impl<Account: Copy + Eq, Receipt: Copy> Grant<Account, Receipt> {
         Ok(Self {
             expires_at: grant.expires_at,
             address,
-            peer: Peer::from_grant(grant)?,
+            peer: Peer(grant.verified_origin()?),
             chain: permissions.id,
             methods: permissions.methods.clone(),
             requests: HashMap::new(),
@@ -177,17 +192,14 @@ impl<Account: Copy + Eq, Receipt: Copy> Grant<Account, Receipt> {
 }
 
 #[derive(Clone)]
-pub struct Peer {
-    origin: Option<String>,
-    sdk_match: bool,
-}
+pub struct Peer(String);
 
-fn normalized_origin(origin: &str) -> Option<String> {
+pub fn normalized_origin(origin: &str) -> Option<String> {
     if origin.len() > 512 {
         return None;
     }
     let url = url::Url::parse(origin).ok()?;
-    (matches!(url.scheme(), "https" | "http")
+    (url.scheme() == "https"
         && url.host().is_some()
         && url.username().is_empty()
         && url.password().is_none())
@@ -195,41 +207,18 @@ fn normalized_origin(origin: &str) -> Option<String> {
 }
 
 impl Peer {
-    fn from_grant(grant: &WalletConnectGrant) -> Result<Self, String> {
-        let origin = grant.origin.as_deref().and_then(normalized_origin);
-        let sdk_match = if let Some(reported) = &grant.sdk_verified_origin {
-            if origin.is_none() || normalized_origin(reported) != origin {
-                return Err("Conflicting WalletConnect proposal domain".into());
-            }
-            true
-        } else {
-            false
-        };
-        Ok(Self { origin, sdk_match })
-    }
-
     fn for_request(&self, reported: Option<&str>) -> Result<Self, String> {
-        let mut peer = self.clone();
-        if self.sdk_match
-            && let Some(reported) = reported
-            && normalized_origin(reported) != self.origin
-        {
-            return Err("The verified dApp domain changed".into());
+        if reported.and_then(normalized_origin).as_ref() != Some(&self.0) {
+            return Err("The verified dApp domain changed or is unavailable".into());
         }
-        peer.sdk_match &= reported.is_some();
-        Ok(peer)
+        Ok(self.clone())
     }
 
-    // Both Verify results are forwarded by the wallet UI. Rust does not attest them.
     pub fn sdk_reported_origin(&self) -> Option<&str> {
-        self.origin.as_deref().filter(|_| self.sdk_match)
+        Some(&self.0)
     }
 
     pub fn display(&self) -> String {
-        match (&self.origin, self.sdk_reported_origin()) {
-            (_, Some(origin)) => format!("{origin} (wallet UI reports WalletConnect Verify match)"),
-            (Some(origin), None) => format!("{origin} (unverified domain)"),
-            (None, None) => "Unknown domain (unverified)".into(),
-        }
+        format!("{} (WalletConnect Verify via isolated SDK)", self.0)
     }
 }

@@ -11,7 +11,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-pub use grant::{Peer, Policy, WalletConnectChainGrant, WalletConnectGrant};
+pub use grant::{Peer, Policy, WalletConnectChainGrant, WalletConnectGrant, normalized_origin};
 pub use request::{Claim, Preparation, WalletConnectRequest};
 pub use sessions::Sessions;
 pub use storage::{SavedConnections, Storage, session_checkpoint};

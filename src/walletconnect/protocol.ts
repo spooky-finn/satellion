@@ -77,7 +77,7 @@ export interface WalletConnectPolicy {
 function dapp_origin(url: string): string {
   try {
     const origin = new URL(url)
-    return origin.protocol === 'https:' || origin.protocol === 'http:'
+    return origin.protocol === 'https:' && !origin.username && !origin.password
       ? origin.origin
       : ''
   } catch {
@@ -125,6 +125,8 @@ export class Proposal {
       event.verifyContext,
       event.params.proposer.metadata,
     )
+    if (!this.peer.verified)
+      throw new Error('WalletConnect requires a verified HTTPS origin.')
     this.address = address
     this.permissions = policy.permissions(event.params, settings)
   }

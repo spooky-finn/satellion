@@ -2,6 +2,7 @@
 //! host → wallet → revocation order, including the final IPC handoff.
 mod access;
 mod bridge;
+mod evidence;
 mod window;
 
 #[cfg(test)]
@@ -10,7 +11,7 @@ mod tests;
 use tauri::{AppHandle, Manager, State, Webview, WindowEvent, ipc::Channel};
 use tokio::sync::Mutex;
 use walletconnect_core::{
-    Storage,
+    Storage, WalletConnectRequest,
     relay::{RelayCommand, RelayMessage},
 };
 
@@ -55,10 +56,16 @@ impl RelayHost {
     pub(super) async fn take_checkpoint(
         &self,
         topic: &str,
-    ) -> Result<(RelayAccess, Storage), String> {
+    ) -> Result<(RelayAccess, String, Storage), String> {
         let mut current = self.0.lock().await;
         let (access, bridge) = Host::active(&mut current, None)?;
-        Ok((access.clone(), bridge.take_checkpoint(topic)?))
+        let (origin, storage) = bridge.take_checkpoint(topic)?;
+        Ok((access.clone(), origin, storage))
+    }
+
+    pub(super) async fn take_request(&self, request: &WalletConnectRequest) -> Result<(), String> {
+        let mut current = self.0.lock().await;
+        Host::active(&mut current, None)?.1.take_request(request)
     }
 
     /// Policy changes hold the config lock until destruction is acknowledged.
@@ -129,17 +136,55 @@ pub async fn walletconnect_host_message(
 
 #[tauri::command]
 pub async fn walletconnect_host_send(
+    app: AppHandle,
     hosts: State<'_, RelayHost>,
     config: State<'_, Mutex<Config>>,
     sk: State<'_, SK>,
     context: String,
     command: RelayCommand,
 ) -> Result<(), String> {
+    let label = window::label(&context);
+    let consent = if let RelayCommand::Approve { id, args } = &command {
+        let (access, approval) = {
+            let config = config.lock().await;
+            WalletConnectConfig::enabled(&config)?;
+            let mut current = hosts.0.lock().await;
+            let (access, bridge) = Host::active(&mut current, Some(&label))?;
+            let address = access
+                .with_session(&config, &sk, |session, _| {
+                    Ok(crate::eth::walletconnect::active_address(session)?.to_checksum(None))
+                })
+                .await?;
+            (access.clone(), bridge.proposal(*id, args, address)?)
+        };
+        // Release every lock while the user decides. The exact proposal Arc
+        // must still be live on this host when we hand the approval to the SDK.
+        if !crate::native_approval::confirm(
+            &app,
+            "Connect WalletConnect dApp?",
+            &approval.description(),
+            "Connect",
+            || {
+                if access.revoked() {
+                    Err("WalletConnect host was revoked".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await?
+        {
+            return Err("Connection declined".into());
+        }
+        Some(approval)
+    } else {
+        None
+    };
     let config = config.lock().await;
     let mut current = hosts.0.lock().await;
-    let (access, bridge) = Host::active(&mut current, Some(&window::label(&context)))?;
+    let (access, bridge) = Host::active(&mut current, Some(&label))?;
     bridge
-        .send(command, async |command, channel| {
+        .send(command, consent, async |command, channel| {
             access
                 .dispatch(command, &config, &sk, |cmd| {
                     channel.send(cmd).map_err(|e| e.to_string())

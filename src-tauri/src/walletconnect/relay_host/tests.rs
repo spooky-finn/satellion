@@ -28,6 +28,34 @@ fn session(config: &Config) -> Session {
     Session::new(wallet, Duration::from_secs(120))
 }
 
+fn namespaces() -> Value {
+    json!({"eip155":{"accounts":["eip155:1:0x1234"],"methods":["personal_sign"],"events":[]}})
+}
+async fn approve(bridge: &mut RelayBridge) {
+    let args = json!({"id":11,"namespaces":namespaces()});
+    let proposal = || RelayMessage::Proposal {
+        event: json!({"id":11,"verifyContext":{"verified":{"validation":"VALID","origin":"https://swap.example"}}}),
+    };
+    bridge.forward(proposal()).unwrap();
+    let stale = bridge.proposal(2, &args, "0x1234".into()).unwrap();
+    bridge.forward(proposal()).unwrap();
+    let command = || RelayCommand::Approve {
+        id: 2,
+        args: args.clone(),
+    };
+    assert!(
+        bridge
+            .send(command(), Some(stale), async |_, _| panic!())
+            .await
+            .is_err()
+    );
+    let consent = bridge.proposal(2, &args, "0x1234".into()).unwrap();
+    bridge
+        .send(command(), Some(consent), async |_, _| Ok(()))
+        .await
+        .unwrap();
+}
+
 fn approval(topic: &str) -> RelayMessage {
     RelayMessage::Approved {
         id: 2,
@@ -39,7 +67,7 @@ fn approval(topic: &str) -> RelayMessage {
             ),
             (
                 "wc@2:client:0.3//session".into(),
-                json!([{"topic": topic, "expiry": now() + 60}]),
+                json!([{"topic": topic, "expiry": now() + 60,"namespaces":namespaces()}]),
             ),
         ]),
     }
@@ -66,31 +94,35 @@ async fn only_initialized_channels_can_handoff_a_checkpoint_once() {
     };
     assert!(
         bridge
-            .send(init(), async |_, _| Err("handoff failed".into()))
+            .send(init(), None, async |_, _| Err("handoff failed".into()))
             .await
             .is_err()
     );
     assert!(bridge.forward(approval(&topic)).is_err());
     bridge
-        .send(init(), async |cmd, channel| {
+        .send(init(), None, async |cmd, channel| {
             channel.send(cmd).map_err(|e| e.to_string())
         })
         .await
         .unwrap();
     assert!(
         bridge
-            .send(init(), async |_, _| panic!("repeated init"))
+            .send(init(), None, async |_, _| panic!("repeated init"))
             .await
             .is_err()
     );
     assert!(bridge.forward(RelayMessage::Ready).is_err());
 
+    assert!(bridge.forward(approval(&topic)).is_err());
+    approve(&mut bridge).await;
     assert!(bridge.forward(approval(&topic)).unwrap());
     assert!(bridge.take_checkpoint("unrelated").is_err());
-    let storage = bridge.take_checkpoint(&topic).unwrap();
+    let (origin, storage) = bridge.take_checkpoint(&topic).unwrap();
+    assert_eq!(origin, "https://swap.example");
     assert_eq!(storage["wc@2:core:0.3//keychain"][&topic], "cd".repeat(32));
     assert!(bridge.take_checkpoint(&topic).is_err());
 
+    approve(&mut bridge).await;
     bridge.forward(approval(&topic)).unwrap();
     bridge
         .forward(RelayMessage::SessionEnded {
@@ -98,6 +130,50 @@ async fn only_initialized_channels_can_handoff_a_checkpoint_once() {
         })
         .unwrap();
     assert!(bridge.take_checkpoint(&topic).is_err());
+
+    let mut request = WalletConnectRequest {
+        topic: topic.clone(),
+        id: "41".into(),
+        handle: "1".repeat(32),
+        chain: 1,
+        method: "eth_sendTransaction".into(),
+        verified_origin: Some("https://swap.example".into()),
+        params_json: r#"[{"value":"1"}]"#.into(),
+        expires_at: now() + 60,
+    };
+    let event = |validation: &str, origin: &str| RelayMessage::Request {
+        expiry: u64::from(request.expires_at),
+        event: json!({
+            "id":41,"topic":topic,"verifyContext":{"verified":{"origin":origin,"validation":validation}},
+            "params":{"chainId":"eip155:1","request":{"method":request.method,"params":["array",[["object",[["value","1"]]]]]}}
+        }),
+    };
+    assert!(
+        !bridge
+            .forward(event("UNKNOWN", "https://swap.example"))
+            .unwrap()
+    );
+    assert!(
+        !bridge
+            .forward(event("VALID", "http://swap.example"))
+            .unwrap()
+    );
+    assert!(bridge.take_request(&request).is_err());
+    assert!(
+        bridge
+            .forward(event("VALID", "https://swap.example"))
+            .unwrap()
+    );
+    request.params_json = r#"[{"value":"2"}]"#.into();
+    assert!(bridge.take_request(&request).is_err());
+    request.params_json = r#"[{"value":"1"}]"#.into();
+    assert!(
+        bridge
+            .forward(event("VALID", "https://swap.example"))
+            .unwrap()
+    );
+    bridge.take_request(&request).unwrap();
+    assert!(bridge.take_request(&request).is_err());
 }
 
 #[tokio::test]
@@ -118,7 +194,7 @@ async fn retired_host_cannot_publish_or_clear_grants_in_a_reopened_wallet() {
         handle: handle.clone(),
         chain: 1,
         method: "personal_sign".into(),
-        verified_origin: None,
+        verified_origin: Some("https://swap.example".into()),
         params_json: "[]".into(),
         expires_at: now() + 60,
     };
