@@ -29,6 +29,14 @@ async walletconnectDisconnect(topic: string) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async walletconnectDisconnectAll() : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("walletconnect_disconnect_all") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async walletconnectPrepare(request: WalletConnectRequest) : Promise<Result<WalletConnectReview, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("walletconnect_prepare", { request }) };

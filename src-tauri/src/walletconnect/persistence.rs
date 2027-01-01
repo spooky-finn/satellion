@@ -1,7 +1,8 @@
 use alloy::primitives::keccak256;
 use walletconnect_core::{SavedConnections, Storage, WalletConnectGrant};
 
-use super::now;
+use super::{now, revocations};
+use crate::db::Pool;
 use crate::{
     config::Config,
     eth::walletconnect::{POLICY, active_address},
@@ -22,25 +23,40 @@ pub(crate) fn scope(config: &Config, wallet: &Wallet) -> String {
         .to_string()
 }
 
-/// Settings IPC needs only grants, not a clone of the SDK keychain.
-pub(super) fn active_grants(config: &Config, wallet: &Wallet) -> Vec<WalletConnectGrant> {
-    let Some(saved) = wallet.walletconnect.get(&scope(config, wallet)) else {
-        return Vec::new();
-    };
-    saved.active_grants(&POLICY, now()).collect()
+fn filtered(db: &Pool, wallet: &Wallet, scope: &str) -> Result<SavedConnections, String> {
+    revocations::filtered(
+        db,
+        wallet.walletconnect.get(scope).cloned().unwrap_or_default(),
+    )
 }
 
-/// Restore authority from wallet grants, never from SDK session metadata.
-/// Only release keys for topics accepted by the current account and network.
+pub(super) fn active_grants(
+    config: &Config,
+    wallet: &Wallet,
+    db: &Pool,
+) -> Result<Vec<WalletConnectGrant>, String> {
+    Ok(filtered(db, wallet, &scope(config, wallet))?
+        .active_grants(&POLICY, now())
+        .collect())
+}
+
+/// Restore only the exact grants shown by the native dialog. Re-read both
+/// stores under the lock to catch disconnects during user interaction.
 pub(crate) fn restore(
     session: &mut Session,
     scope: &str,
+    db: &Pool,
+    approved: &[WalletConnectGrant],
 ) -> Result<(Vec<String>, Storage), String> {
-    let Some(saved) = session.wallet.walletconnect.get(scope) else {
-        return Ok((Vec::new(), Storage::new()));
-    };
+    let saved = filtered(db, &session.wallet, scope)?;
+    if !saved
+        .active_grants(&POLICY, now())
+        .eq(approved.iter().cloned())
+    {
+        return Err("Saved WalletConnect sessions changed. Review them again.".into());
+    }
     let address = active_address(session)?;
-    Ok(session.walletconnect.restore(saved, address, now()))
+    Ok(session.walletconnect.restore(&saved, address, now()))
 }
 
 pub(super) fn save(
@@ -159,14 +175,36 @@ mod tests {
             .unwrap()
             .to_model(config.clone(), passphrase)
             .unwrap();
-        assert_eq!(active_grants(&config, &reopened)[0].expires_at, expiry);
+        let path =
+            std::env::temp_dir().join(format!("wc-revocations-{}.sqlite", rand::random::<u128>()));
+        let open = || crate::eth::walletconnect::tests::open_recovery_db(path.to_str().unwrap());
+        let db = open();
+        let grants = active_grants(&config, &reopened, &db).unwrap();
+        assert_eq!(grants[0].expires_at, expiry);
         let mut session = Session::new(reopened, std::time::Duration::from_secs(120));
-        let (topics, storage) = restore(&mut session, &initial_scope).unwrap();
+        assert!(restore(&mut session, &initial_scope, &db, &[]).is_err());
+        let (topics, storage) = restore(&mut session, &initial_scope, &db, &grants).unwrap();
         assert_eq!(topics, [topic.as_str()]);
         assert_eq!(storage[SDK_KEYCHAIN][&topic], key);
+        // Simulate a failed wallet write by keeping the original encrypted
+        // checkpoint. The independent journal still survives SQLite reopen.
+        session.walletconnect.disconnect(&topic);
+        revocations::record(&db, [topic.as_str()]).unwrap();
+        drop(db);
+        let db = open();
+        assert!(restore(&mut session, &initial_scope, &db, &grants).is_err());
+        let (topics, storage) = restore(&mut session, &initial_scope, &db, &[]).unwrap();
+        assert!(topics.is_empty() && storage.is_empty());
+        assert!(
+            active_grants(&config, &session.wallet, &db)
+                .unwrap()
+                .is_empty()
+        );
         let mut reopened = session.wallet;
         reopened.eth.create_account("Other account".into());
-        assert!(active_grants(&config, &reopened).is_empty());
+        assert!(active_grants(&config, &reopened, &db).unwrap().is_empty());
+        drop(db);
+        std::fs::remove_file(path).unwrap();
 
         let saved = reopened.walletconnect.get_mut(&initial_scope).unwrap();
         assert!(saved.disconnect(&topic));

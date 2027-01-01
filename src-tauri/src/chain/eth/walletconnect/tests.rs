@@ -30,7 +30,7 @@ use walletconnect_core::{WalletConnectGrant, WalletConnectRequest, relay::RelayC
 const TOKEN: Address = address!("dac17f958d2ee523a2206206994597c13d831ec7");
 pub(crate) const SPENDER: Address = address!("2000000000000000000000000000000000000000");
 
-pub(super) fn open_recovery_db(path: &str) -> crate::db::Pool {
+pub(crate) fn open_recovery_db(path: &str) -> crate::db::Pool {
     use diesel::{SqliteConnection, r2d2::ConnectionManager};
     use diesel_migrations::MigrationHarness;
     let db = crate::db::Pool::builder()

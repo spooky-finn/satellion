@@ -60,22 +60,8 @@ impl RelayAccess {
         sk: &SK,
         send: impl FnOnce(RelayCommand) -> Result<(), String>,
     ) -> Result<(), String> {
-        if let RelayCommand::Init { id, project, .. } = command {
-            let settings = WalletConnectConfig::enabled(config)?;
-            if project != settings.project_id() {
-                return Err("WalletConnect project changed".into());
-            }
-            return self
-                .with_session(config, sk, |session, scope| {
-                    let (topics, storage) = persistence::restore(session, scope)?;
-                    send(RelayCommand::Init {
-                        id,
-                        project,
-                        storage,
-                        topics,
-                    })
-                })
-                .await;
+        if matches!(command, RelayCommand::Init { .. }) {
+            return Err("WalletConnect startup requires native restoration consent".into());
         }
 
         if matches!(command, RelayCommand::Approve { .. }) {

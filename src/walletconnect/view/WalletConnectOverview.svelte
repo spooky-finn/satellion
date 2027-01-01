@@ -95,6 +95,17 @@
   <p role="status">Loading WalletConnect settings…</p>
 {/if}
 
+{#if vm.settings || vm.error}
+  <button
+    type="button"
+    class="btn btn-plain"
+    disabled={pairing_disabled}
+    onclick={() => vm.disconnect_all()}
+  >
+    Disconnect all dApps across wallet accounts
+  </button>
+{/if}
+
 <style>
   .app-description {
     flex: 1 1 12rem;

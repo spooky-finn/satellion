@@ -341,3 +341,17 @@ test('a discarded Ethereum model cannot reactivate the wallet after lock', async
   await wallet.eth.load_active_account()
   assert.equal(wallet.walletconnect.address, address)
 })
+
+test('disconnect all preserves the retry path until native removal succeeds', async t => {
+  const { vm, commands } = await session(t)
+  commands.walletconnectDisconnectAll = async () => ok(false)
+  await vm.disconnect_all()
+  assert.equal(vm.sessions.length, 1)
+  commands.walletconnectDisconnectAll = async () => ({ status: 'error', error: 'storage failure' })
+  await vm.disconnect_all()
+  assert.match(vm.error, /Retry Disconnect all/)
+  assert.equal(vm.sessions.length, 1)
+  commands.walletconnectDisconnectAll = async () => ok(true)
+  await vm.disconnect_all()
+  assert.equal(vm.sessions.length, 0)
+})

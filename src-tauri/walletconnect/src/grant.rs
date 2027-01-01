@@ -11,7 +11,7 @@ const MAX_REQUESTS_PER_GRANT: usize = 128;
 pub(crate) const OUTSIDE_SESSION: &str =
     "WalletConnect request is outside the active wallet session";
 
-#[derive(Clone, Deserialize, Serialize, Type)]
+#[derive(Clone, Deserialize, Serialize, Type, PartialEq, Eq)]
 pub struct WalletConnectGrant {
     pub topic: String,
     pub address: String,
@@ -21,7 +21,7 @@ pub struct WalletConnectGrant {
     chains: Vec<WalletConnectChainGrant>,
 }
 
-#[derive(Clone, Deserialize, Serialize, Type)]
+#[derive(Clone, Deserialize, Serialize, Type, PartialEq, Eq)]
 pub struct WalletConnectChainGrant {
     pub id: u32,
     pub methods: Vec<String>,
