@@ -5,6 +5,7 @@ use specta::specta;
 
 use crate::{
     chain::btc::{
+        approval::{PendingSpend, Review},
         discovery::WalletDiscoverer,
         dtos::{
             ActiveAccountView, BroadcastTxRequest, BroadcastTxResponse, BuildTxRequest,
@@ -14,7 +15,7 @@ use crate::{
         fee_bump::{BuildCpfpParams, build_cpfp_psbt},
         fee_estimator::estimate_fee_rate,
         key_derivation::{Change, Proposal},
-        tx_builder::{BuildPsbtParams, build_psbt, sign_psbt},
+        tx_builder::{BuildPsbtParams, build_psbt},
     },
     chain_trait::SecureKey,
     config::BlockChain,
@@ -226,6 +227,7 @@ pub async fn build_tx(
 ) -> Result<BuildTxResponse, String> {
     let mut sk = sk.lock().await;
     let wallet = sk.wallet()?;
+    wallet.btc.discard_review();
     let account = wallet.btc.active_account()?;
     let prk = wallet.btc.prk()?;
     let xpriv = prk.expose();
@@ -253,13 +255,9 @@ pub async fn build_tx(
     })
     .map_err(|e| format!("failed to build PSBT: {e}"))?;
 
-    let review = BuildTxResponse {
-        recipient: pending_tx.recipient.clone().ok_or("Missing recipient")?,
-        amount: pending_tx.send_value_sat.to_string(),
-        total: (pending_tx.send_value_sat + u64::from(pending_tx.fee)).to_string(),
-        fee: pending_tx.fee,
-    };
-    wallet.btc.pending_tx = Some(pending_tx);
+    let pending = PendingSpend::new(pending_tx);
+    let review = pending.preview()?;
+    wallet.btc.pending_tx = Some(pending);
 
     Ok(review)
 }
@@ -269,42 +267,34 @@ pub async fn build_tx(
 #[tracing::instrument(name = "bump_fee_cpfp", skip_all, err)]
 pub async fn bump_fee_cpfp(
     req: BumpFeeRequest,
+    app: tauri::AppHandle,
+    tx_repository: tauri::State<'_, TxRepository>,
     sk: tauri::State<'_, SK>,
 ) -> Result<BumpFeeResponse, String> {
-    let mut sk = sk.lock().await;
-    let wallet = sk.wallet()?;
-    let prk = wallet.btc.prk()?;
-    let parent_tx_id =
-        Txid::from_str(&req.parent_tx_id).map_err(|e| format!("invalid parent_tx_id: {e}"))?;
+    let handle = {
+        let mut keeper = sk.lock().await;
+        let wallet = keeper.wallet()?;
+        wallet.btc.discard_review();
+        let prk = wallet.btc.prk()?;
+        let parent_tx_id =
+            Txid::from_str(&req.parent_tx_id).map_err(|e| format!("invalid parent_tx_id: {e}"))?;
 
-    let built = build_cpfp_psbt(&BuildCpfpParams {
-        parent_tx_id,
-        target_fee_rate_sat_vb: req.target_fee_rate_sat_vb,
-        config: wallet.config.btc.clone(),
-        account: wallet.btc.active_account()?,
-        xpriv: prk.expose(),
-    })?;
-    let change_key_path = built.change_key_path.clone();
-    let fee = built.fee;
-
-    let tx = sign_psbt(built.psbt, &prk)?;
-    let child_tx_id = wallet
-        .btc
-        .server
-        .broadcast_tx(&tx)
-        .await
-        .map_err(|e| format!("fail to broadcast cpfp tx: {e}"))?;
-
-    wallet
-        .btc
-        .get_active_account_mut()?
-        .keychain
-        .push(change_key_path);
-    wallet.persist()?;
-
+        let built = build_cpfp_psbt(&BuildCpfpParams {
+            parent_tx_id,
+            target_fee_rate_sat_vb: req.target_fee_rate_sat_vb,
+            config: wallet.config.btc.clone(),
+            account: wallet.btc.active_account()?,
+            xpriv: prk.expose(),
+        })?;
+        let pending = PendingSpend::new(built);
+        let handle = pending.handle.clone();
+        wallet.btc.pending_tx = Some(pending);
+        handle
+    };
+    let (child_tx_id, child_fee) = approve_and_send(&app, &sk, &tx_repository, &handle).await?;
     Ok(BumpFeeResponse {
         child_tx_id,
-        child_fee: fee,
+        child_fee,
     })
 }
 
@@ -312,52 +302,87 @@ pub async fn bump_fee_cpfp(
 #[tauri::command]
 #[tracing::instrument(name = "broadcast_tx", skip_all, err)]
 pub async fn broadcast_tx(
-    _req: BroadcastTxRequest,
+    req: BroadcastTxRequest,
+    app: tauri::AppHandle,
     sk: tauri::State<'_, SK>,
     tx_repository: tauri::State<'_, TxRepository>,
 ) -> Result<BroadcastTxResponse, String> {
-    let mut sk = sk.lock().await;
-    let wallet = sk.wallet()?;
+    let (tx_id, _) = approve_and_send(&app, &sk, &tx_repository, &req.handle).await?;
+    Ok(BroadcastTxResponse { tx_id })
+}
 
-    let tx = wallet.btc.pending_tx.take().expect("pending tx not found");
-    let signed_tx = sign_psbt(tx.psbt, &wallet.btc.prk()?)?;
+async fn approve_and_send(
+    app: &tauri::AppHandle,
+    sk: &SK,
+    tx_repository: &TxRepository,
+    handle: &str,
+) -> Result<(String, u32), String> {
+    let review = Review::claim(sk.lock().await.unexpired_session()?, handle)?;
+    let payment = &review.payment;
+    let bump = payment.recipient.is_none();
+    let action = if bump {
+        "Pay child fee"
+    } else {
+        "Send bitcoin"
+    };
+    if !crate::native_approval::confirm(app, action, &review.details, action, || review.live())
+        .await?
+    {
+        return Err("Bitcoin payment cancelled".into());
+    }
+    let mut keeper = sk.lock().await;
+    let signed_tx = keeper.with_current_session(&review.access, |session| {
+        review.sign(&mut session.wallet.btc)
+    })?;
+    let wallet = &mut keeper.unexpired_session()?.wallet;
     let vsize = signed_tx.vsize() as u32;
-
-    let tx_id = wallet
-        .btc
-        .server
-        .broadcast_tx(&signed_tx)
-        .await
-        .map_err(|e| format!("fail to broadcast tx: {}", e))?;
-
+    let local_id = signed_tx.compute_txid().to_string();
+    if payment.has_change() {
+        wallet
+            .btc
+            .get_active_account_mut()?
+            .keychain
+            .push(payment.change_key_path.clone());
+        wallet.persist()?;
+    }
+    review.live()?;
+    tokio::select! {
+        biased;
+        _ = review.access.cancelled() => return Err(format!("Wallet locked. Check {local_id} before retrying.")),
+        result = wallet.btc.server.broadcast_tx(&signed_tx) => {
+            if result.as_ref().ok() != Some(&local_id) {
+                return Err(format!("Broadcast uncertain. Check {local_id} before retrying."));
+            }
+        }
+    }
+    let tx_id = local_id;
     let chain_data = BtcChainData {
         vsize: Some(vsize),
         rbf: true,
-        parent_tx_id: None,
-        change_value_sat: None,
+        parent_tx_id: bump.then(|| signed_tx.input[0].previous_output.txid.to_string()),
+        change_value_sat: payment
+            .has_change()
+            .then(|| signed_tx.output[0].value.to_sat()),
     };
     let _ = tx_repository.insert(NewTx {
         tx_hash: tx_id.clone(),
         wallet_name: wallet.name.clone(),
         chain: BlockChain::Bitcoin,
         account_index: wallet.btc.active_account as i32,
-        direction: TxDirection::Outgoing,
+        direction: if bump {
+            TxDirection::SelfTransfer
+        } else {
+            TxDirection::Outgoing
+        },
         status: TxStatus::Pending,
         from_address: None,
-        to_address: tx.recipient.clone(),
-        amount: tx.send_value_sat as i64,
-        fee: Some(tx.fee as i32),
+        to_address: payment.recipient.clone(),
+        amount: payment.send_value_sat as i64,
+        fee: Some(payment.fee as i32),
         block_height: None,
         chain_data: serde_json::to_value(chain_data).unwrap_or_default(),
         created_at: utils::now() as i64,
     });
 
-    {
-        // save change key
-        let account = wallet.btc.get_active_account_mut()?;
-        account.keychain.push(tx.change_key_path);
-        wallet.persist()?;
-    }
-
-    Ok(BroadcastTxResponse { tx_id })
+    Ok((tx_id, payment.fee))
 }

@@ -114,7 +114,9 @@ pub fn build_cpfp_psbt(p: &BuildCpfpParams) -> Result<BuildTxResult, String> {
     }
 
     Ok(BuildTxResult {
-        fee: fee as u32,
+        fee: fee
+            .try_into()
+            .map_err(|_| "Child fee exceeds supported range")?,
         psbt,
         change_key_path: LabeledKeyDerivationPath {
             label: "Change".to_string(),

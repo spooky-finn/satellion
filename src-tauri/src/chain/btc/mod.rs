@@ -1,4 +1,5 @@
 pub mod account;
+mod approval;
 pub mod coin_selection;
 pub mod commands;
 pub mod config;
