@@ -173,10 +173,12 @@ impl Approval {
                 })
                 .await
             }
-            Action::TypedData(hash) => {
+            Action::TypedData(revoke) => {
+                revoke.check_state(&self.url).await?;
                 self.with_signer(config, sk, |signer| {
+                    revoke.check_time()?;
                     signer
-                        .sign_hash_sync(hash)
+                        .sign_hash_sync(&revoke.digest)
                         .map_err(|_| "Could not sign the typed data".into())
                 })
                 .await

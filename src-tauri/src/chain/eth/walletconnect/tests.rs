@@ -865,7 +865,7 @@ async fn sign_in_requires_matching_origin_and_a_live_handle_to_publish() {
 }
 
 #[tokio::test]
-async fn typed_data_signature_matches_the_reviewed_large_integer() {
+async fn typed_data_rejects_unrecognized_orders_before_rpc() {
     let wallet = TestWallet::new(Config::default(), open_recovery_db(":memory:")).await;
     let address = wallet.address;
     let typed = json!({
@@ -873,27 +873,17 @@ async fn typed_data_signature_matches_the_reviewed_large_integer() {
         "primaryType": "Order", "domain": {"chainId": 1},
         "message": {"quantity": "9007199254740993"}
     });
-    let digest = serde_json::from_value::<alloy_dyn_abi::eip712::TypedData>(typed.clone())
-        .unwrap()
-        .eip712_signing_hash()
-        .unwrap();
-
     let order = wallet.request(1, "eth_signTypedData_v4", json!([address, typed]));
-    let order_review = wallet.prepare(&order).await.unwrap();
-    assert!(order_review.details.unwrap().contains("9007199254740993"));
-    let signed = wallet.approve(&order, async |_| Ok(true)).await.unwrap();
-    let WalletConnectOutcome::Signature {
-        signature: order_signature,
-    } = signed
-    else {
-        panic!("expected a typed-data signature");
-    };
-    assert_eq!(
-        order_signature
-            .parse::<Signature>()
-            .unwrap()
-            .recover_address_from_prehash(&digest)
-            .unwrap(),
-        address
+    assert!(
+        wallet
+            .prepare(&order)
+            .await
+            .is_err_and(|e| e.contains("ERC-2612"))
+    );
+    assert!(
+        wallet
+            .approve(&order, unexpected_confirmation)
+            .await
+            .is_err()
     );
 }

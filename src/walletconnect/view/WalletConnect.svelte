@@ -101,7 +101,12 @@
       <h3>{vm.network} permissions</h3>
       <ul class="method-list">
         {#each grant.methods as method (method)}
-          <li><code>{method}</code></li>
+          <li>
+            <code>{method}</code>
+            {#if method === 'eth_signTypedData_v4'}
+              — USDC allowance revocations only
+            {/if}
+          </li>
         {:else}
           <li class="muted">No request methods</li>
         {/each}

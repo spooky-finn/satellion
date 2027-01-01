@@ -11,6 +11,7 @@ mod approval;
 mod assets;
 mod clear_review;
 mod effects;
+mod permit;
 mod policy;
 mod relay_bridge;
 mod request;

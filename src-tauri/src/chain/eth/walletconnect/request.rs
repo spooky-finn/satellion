@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, B256, Bytes};
+use alloy::primitives::{Address, Bytes};
 use serde_json::Value;
 use tokio::sync::Mutex;
 use walletconnect_core::{Preparation, WalletConnectRequest};
@@ -12,7 +12,7 @@ use crate::{config::Config, db::Pool, session::SK, sys::clock};
 pub(super) enum Action {
     Transaction(Box<PreparedTransaction>),
     Message(Bytes),
-    TypedData(B256),
+    TypedData(super::permit::Revocation),
     SwitchChain(u32),
 }
 
@@ -102,11 +102,10 @@ async fn prepare_action(
         }
         ("eth_signTypedData_v4", [from, payload]) => {
             check_signer(from, address)?;
-            Action::TypedData(typed_data::review_typed_data(
-                payload,
-                request.chain,
-                &mut review,
-            )?)
+            let revoke =
+                super::permit::Revocation::review(payload, request.chain, address, &mut review)?;
+            revoke.check_state(url).await?;
+            Action::TypedData(revoke)
         }
         ("wallet_switchEthereumChain", [params]) => {
             let id = params
