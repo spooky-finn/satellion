@@ -78,6 +78,7 @@ pub async fn get_wallet_balance(
     let wallet = sk.wallet()?;
 
     let provider = provider.inner();
+    eth::require_chain(provider, 1).await?;
     let address = parse_addres(&address)?;
     let wei_balance = provider
         .get_balance(address)
@@ -294,6 +295,18 @@ pub async fn execute_transfer(
         )?;
         session.access().clone()
     };
+    if meta.token.address != ETH.address {
+        let decimals =
+            eth::erc20_retriver::new_contract_api(builder.provider().clone(), meta.token.address)
+                .decimals()
+                .call()
+                .await
+                .map_err(|_| "Could not confirm token scale")?;
+        if decimals != meta.token.decimals {
+            builder.discard_pending();
+            return Err("Token decimals changed. Check the asset before sending.".into());
+        }
+    }
     let action = if meta.token.address == ETH.address {
         "Send ETH"
     } else {
