@@ -70,12 +70,31 @@ impl Wallet {
             name,
             last_used_chain: BlockChain::Bitcoin,
             birth_date,
-            version: 2,
+            version: 3,
             walletconnect: BTreeMap::new(),
             btc: btc::BitcoinWallet::new(config.clone(), Arc::clone(&secret)),
             eth: eth::EthereumWallet::new(config.clone(), secret),
             keeper: WalletKeeper::default(),
             config,
+        })
+    }
+
+    pub(crate) fn recovery_identity(&self) -> Result<RecoveryIdentity, String> {
+        use crate::chain_trait::SecureKey;
+        let (key, path) = self
+            .btc
+            .get_account(0)?
+            .main_key(&self.btc.prk()?, self.config.btc.network())?;
+        Ok(RecoveryIdentity {
+            bitcoin_path: path.to_string(),
+            bitcoin: key.taproot_address.to_string(),
+            ethereum_path: "m/44'/60'/0'/0/0".into(),
+            ethereum: self
+                .eth
+                .build_account_prk(0)?
+                .expose()
+                .address()
+                .to_checksum(None),
         })
     }
 
@@ -98,5 +117,20 @@ impl Wallet {
     {
         f(&mut self.eth)?;
         self.persist()
+    }
+}
+
+/// Encrypted together with recovery material. Stable through account switches.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct RecoveryIdentity {
+    bitcoin_path: String,
+    pub bitcoin: String,
+    ethereum_path: String,
+    pub ethereum: String,
+}
+
+impl RecoveryIdentity {
+    pub fn matches(&self, address: &str) -> bool {
+        self.bitcoin == address.trim() || self.ethereum.eq_ignore_ascii_case(address.trim())
     }
 }

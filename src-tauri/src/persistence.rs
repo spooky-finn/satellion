@@ -8,7 +8,7 @@ use crate::{
     config::{Config, constants::BlockChain},
     encryptor::{self, Envelope},
     sys::{fs::atomic_write, paths},
-    wallet::{Wallet, WalletSecret},
+    wallet::{RecoveryIdentity, Wallet, WalletSecret},
     wallet_keeper::WalletKeeper,
 };
 
@@ -28,6 +28,8 @@ pub struct WalletEntity {
     recovery_words: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_passphrase: Option<String>,
+    #[serde(default)]
+    identity: Option<RecoveryIdentity>,
     pub chain_set: ChainSet,
     pub last_used_chain: u16,
     pub birth_date: Option<u64>,
@@ -56,14 +58,14 @@ impl WalletEntity {
                 self.mnemonic.take().unwrap(),
                 config.xprk_passphrase(passphrase).to_owned(),
             ),
-            (2, None, Some(_), Some(_)) => (
+            (2 | 3, None, Some(_), Some(_)) => (
                 self.recovery_words.take().unwrap(),
                 self.recovery_passphrase.take().unwrap(),
             ),
             _ => return Err("Unsupported wallet credential format".into()),
         };
         let secret = WalletSecret::new(words, passphrase.to_owned(), recovery);
-        Ok(Wallet {
+        let wallet = Wallet {
             keeper: WalletKeeper::default(),
             name: self.name.clone(),
             btc: crate::chain::btc::BitcoinWallet::from_dto(
@@ -81,26 +83,34 @@ impl WalletEntity {
             config,
             version: self.version,
             walletconnect: std::mem::take(&mut self.walletconnect),
-        })
+        };
+        if self.version == 3 && self.identity.as_ref() != Some(&wallet.recovery_identity()?) {
+            return Err(
+                "Recovery addresses differ. Check the Bitcoin network and wallet backup.".into(),
+            );
+        }
+        Ok(wallet)
     }
 
-    pub fn from_model(wallet: &Wallet) -> Self {
-        WalletEntity {
+    pub fn from_model(wallet: &Wallet) -> Result<Self, String> {
+        if wallet.version == 1 {
+            return Err("Verify a known address before saving a legacy wallet".into());
+        }
+        Ok(WalletEntity {
+            identity: Some(wallet.recovery_identity()?),
             name: wallet.name.clone(),
-            mnemonic: (wallet.version == 1).then(|| wallet.btc.with_secret(|s| s.mnemonic.clone())),
-            recovery_words: (wallet.version == 2)
-                .then(|| wallet.btc.with_secret(|s| s.mnemonic.clone())),
-            recovery_passphrase: (wallet.version == 2)
-                .then(|| wallet.btc.with_secret(|s| s.recovery_passphrase.clone())),
+            mnemonic: None,
+            recovery_words: Some(wallet.btc.with_secret(|s| s.mnemonic.clone())),
+            recovery_passphrase: Some(wallet.btc.with_secret(|s| s.recovery_passphrase.clone())),
             chain_set: ChainSet {
                 bitcoin: crate::chain::btc::persistence::WalletStored::from(&wallet.btc),
                 ethereum: crate::chain::eth::persistence::WalletStored::from(&wallet.eth),
             },
             last_used_chain: u16::from(wallet.last_used_chain),
             birth_date: wallet.birth_date,
-            version: wallet.version,
+            version: 3,
             walletconnect: wallet.walletconnect.clone(),
-        }
+        })
     }
 }
 
@@ -125,27 +135,55 @@ impl WalletRepository {
         config: Config,
         wallet_name: &str,
         passphrase: &str,
+        known_address: &str,
     ) -> Result<Wallet, String> {
         let data = self
             .get(wallet_name)
             .map_err(|e| format!("Could not load wallet from disk: {}", e))?;
         let decrypted_json = encryptor::decrypt(&data, passphrase.as_bytes())?;
-        let w = serde_json::from_slice::<WalletEntity>(&decrypted_json)
-            .map_err(|e| format!("fail to parse json wallet into struct {}", e))?;
-        let mut wallet = w.to_model(config, passphrase)?;
+        let mut wallet = Self::recover(&decrypted_json, config, passphrase, known_address)?;
         wallet.keeper.repository = self.clone();
         Ok(wallet)
     }
 
+    fn recover(
+        plaintext: &[u8],
+        mut config: Config,
+        password: &str,
+        known_address: &str,
+    ) -> Result<Wallet, String> {
+        let read = || {
+            serde_json::from_slice::<WalletEntity>(plaintext)
+                .map_err(|_| "Could not read encrypted wallet data".to_owned())
+        };
+        let stored = read()?;
+        if stored.version != 1 {
+            return stored.to_model(config, password);
+        }
+        // Old vaults recorded neither mode nor address. Never use mutable settings
+        // to choose one of two valid, unrelated sets of accounts.
+        if !known_address.trim().is_empty() {
+            for omit in [false, true] {
+                config.security.omit_passphrase_on_private_key = omit;
+                let mut candidate = read()?.to_model(config.clone(), password)?;
+                if candidate.recovery_identity()?.matches(known_address) {
+                    candidate.version = 3;
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err("Legacy wallet requires a known account 0 ETH or primary Taproot address. Check an independent backup or receiving record.".into())
+    }
+
     pub fn save(&self, wallet: &Wallet) -> Result<(), String> {
-        let persisted_wallet = WalletEntity::from_model(wallet);
+        let persisted_wallet = WalletEntity::from_model(wallet)?;
         let json = serde_json::to_string(&persisted_wallet)
             .map_err(|e| format!("Could not serialize wallet: {}", e))?;
         let ciphertext = wallet.btc.with_secret(|secret| {
             encryptor::encrypt(
                 json.as_bytes(),
                 secret.passphrase.as_bytes(),
-                wallet.version,
+                persisted_wallet.version,
             )
         })?;
         self.insert(&wallet.name, ciphertext)
@@ -242,6 +280,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_mode_requires_independent_address_and_new_wallets_pin_both_chains() {
+        for omit in [true, false] {
+            let mut config = Config::default();
+            config.security.omit_passphrase_on_private_key = omit;
+            let original = Wallet::new(
+                config.clone(),
+                "legacy".into(),
+                crate::mnemonic::TEST_MNEMONIC.into(),
+                "1111".into(),
+                None,
+            )
+            .unwrap();
+            let id = original.recovery_identity().unwrap();
+            let mut legacy = WalletEntity::from_model(&original).unwrap();
+            legacy.version = 1;
+            legacy.identity = None;
+            legacy.mnemonic = legacy.recovery_words.take();
+            legacy.recovery_passphrase = None;
+            let bytes = serde_json::to_vec(&legacy).unwrap();
+            config.security.omit_passphrase_on_private_key = !omit;
+            assert!(WalletRepository::recover(&bytes, config.clone(), "1111", "").is_err());
+            assert!(
+                WalletRepository::recover(&bytes, config.clone(), "1111", "unrelated").is_err()
+            );
+            let migrated =
+                WalletRepository::recover(&bytes, config.clone(), "1111", &id.ethereum).unwrap();
+            let mut pinned = WalletEntity::from_model(&migrated).unwrap();
+            assert!(pinned.identity.as_ref() == Some(&id));
+            pinned.identity.as_mut().unwrap().bitcoin.clear();
+            assert!(pinned.to_model(config, "1111").is_err());
+        }
+    }
+
+    #[test]
     fn password_changes_leave_both_accounts_unchanged() {
         for recovery in ["", "abc"] {
             let wallet = Wallet::with_credentials(
@@ -253,7 +325,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let entity = WalletEntity::from_model(&wallet);
+            let entity = WalletEntity::from_model(&wallet).unwrap();
             let json = serde_json::to_string(&entity).unwrap();
             assert!(!json.contains("long vault password"));
             assert!(!json.contains("\"mnemonic\""));
@@ -291,7 +363,7 @@ mod tests {
         wallet.birth_date = Some(42);
         repository.save(&wallet).unwrap();
         assert_eq!(repository.ls().unwrap(), ["Wallet_1"]);
-        let loaded = repository.load(config, &wallet.name, "1111").unwrap();
+        let loaded = repository.load(config, &wallet.name, "1111", "").unwrap();
         assert_eq!(loaded.birth_date, Some(42));
         loaded
             .btc
