@@ -85,7 +85,7 @@ impl EthereumWallet {
             .unwrap()
             .password(&secret.recovery_passphrase)
             .build()
-            .map_err(|e| format!("fail to derive eth signer: {}", e))
+            .map_err(|_| "Could not derive Ethereum signer".to_owned())
             .map(|signer| Prk { signer })
     }
 
