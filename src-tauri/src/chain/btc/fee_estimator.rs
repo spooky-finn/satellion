@@ -1,11 +1,4 @@
-use crate::chain::btc::{
-    config::BitcoinConfig,
-    providers::{
-        btc_node::BtcNode,
-        electrum_adapter::ElectrumAdapter,
-        esplora_adapter::{EsploraAdapter, EsploraProvider},
-    },
-};
+use crate::chain::btc::providers::btc_node::BtcNode;
 
 /// Target confirmation depth (in blocks) for the standard fee tier.
 /// When a per-tx `FeeMode` picker (mirror of the Ethereum side) is added,
@@ -16,59 +9,33 @@ pub const STANDARD_FEE_TARGET_BLOCKS: u16 = 2;
 /// so anything below this wouldn't be relayed anyway.
 pub const MIN_FEE_RATE_SAT_VB: f64 = 1.0;
 
-/// Estimate the sat/vB fee rate for the standard confirmation target.
-///
-/// For the Electrum path: prefer mempool.space (current mempool state) and
-/// fall back to the Electrum server estimate (conservative bitcoind value).
-/// For the Esplora/Tor path: use the Esplora client directly (already proxied).
-pub async fn estimate_fee_rate(server: &BtcNode, config: &BitcoinConfig) -> Result<f64, String> {
-    let raw = match server {
-        BtcNode::Electrum(electrum) => {
-            if config.regtest {
-                electrum_estimate(electrum).await?
-            } else {
-                match mempool_space_estimate().await {
-                    Ok(rate) => rate,
-                    Err(e) => {
-                        tracing::warn!(
-                            "mempool.space fee estimate failed, falling back to electrum: {e}"
-                        );
-                        electrum_estimate(electrum).await?
-                    }
-                }
-            }
-        }
-        BtcNode::Esplora(esplora) => esplora_estimate(esplora).await?,
-    };
-    let rate = if raw.is_finite() && raw > 0.0 {
-        raw
-    } else {
-        MIN_FEE_RATE_SAT_VB
-    };
+/// Fee lookup must follow the exact same route as wallet synchronization.
+/// A failing Tor connection must not open an independent clearnet client.
+pub async fn estimate_fee_rate(server: &BtcNode) -> Result<f64, String> {
+    let rate = server
+        .estimate_fee(u32::from(STANDARD_FEE_TARGET_BLOCKS))
+        .await?;
+    checked_rate(rate)
+}
+
+fn checked_rate(rate: f64) -> Result<f64, String> {
+    // Electrum reports an unavailable quote as a negative sentinel.
+    if !rate.is_finite() || rate <= 0.0 {
+        return Err("Invalid Bitcoin fee estimate".into());
+    }
     Ok(rate.max(MIN_FEE_RATE_SAT_VB))
 }
 
-async fn mempool_space_estimate() -> Result<f64, String> {
-    let estimates = EsploraAdapter::new(EsploraProvider::MempoolSpace.main_net())
-        .get_fee_estimates()
-        .await
-        .map_err(|e| e.to_string())?;
-    (0..=STANDARD_FEE_TARGET_BLOCKS)
-        .rev()
-        .find_map(|target| estimates.get(&target).copied())
-        .ok_or_else(|| "no fee estimate at target depth".to_string())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-async fn electrum_estimate(electrum: &ElectrumAdapter) -> Result<f64, String> {
-    electrum
-        .estimate_fee(STANDARD_FEE_TARGET_BLOCKS as u32)
-        .await
-        .map_err(|e| format!("failed to estimate fee: {e}"))
-}
-
-async fn esplora_estimate(esplora: &EsploraAdapter) -> Result<f64, String> {
-    esplora
-        .estimate_fee_sat_vb(STANDARD_FEE_TARGET_BLOCKS)
-        .await
-        .map_err(|e| e.to_string())
+    #[test]
+    fn unavailable_estimates_cannot_turn_into_minimum_fee_quotes() {
+        for rate in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
+            assert!(checked_rate(rate).is_err());
+        }
+        assert_eq!(checked_rate(0.5).unwrap(), MIN_FEE_RATE_SAT_VB);
+        assert_eq!(checked_rate(3.5).unwrap(), 3.5);
+    }
 }

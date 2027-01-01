@@ -240,7 +240,7 @@ pub async fn build_tx(
         .parse::<u64>()
         .map_err(|e| format!("invalid value: {e}"))?;
 
-    let miner_fee_vbytes = estimate_fee_rate(&wallet.btc.server, &wallet.config.btc).await?;
+    let miner_fee_vbytes = estimate_fee_rate(&wallet.btc.server).await?;
     let pending_tx = build_psbt(&BuildPsbtParams {
         send_value_sat,
         recipient,
