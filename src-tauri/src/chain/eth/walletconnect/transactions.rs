@@ -48,6 +48,10 @@ impl PreparedTransaction {
             })?;
         review.value_eth = Some(format_ether(tx.value.unwrap_or_default()));
         review.fee_eth = Some(format_ether(fee));
+        review.fields.push((
+            "Ethereum envelope".into(),
+            crate::chain::spend_policy::ethereum_details(&tx)?,
+        ));
         if let Some(previous) = &previous_broadcast {
             previous.review(review);
         }
@@ -85,6 +89,7 @@ impl PreparedTransaction {
             .clone()
             .build_1559()
             .map_err(|_| "Could not build the approved Ethereum transaction")?;
+        crate::chain::spend_policy::ethereum(&tx)?;
         match self.policy {
             TransactionPolicy::NativeTransfer => {
                 let TxKind::Call(recipient) = tx.to else {

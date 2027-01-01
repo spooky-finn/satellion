@@ -6,9 +6,10 @@ use bitcoin::{Address, Network, Transaction};
 use super::{
     BitcoinWallet,
     dtos::BuildTxResponse,
-    tx_builder::{BuildTxResult, estimate_taproot_vbytes, sign_psbt},
+    tx_builder::{BuildTxResult, sign_psbt},
 };
 use crate::{
+    chain::spend_policy,
     chain_trait::SecureKey,
     session::{Session, SessionAccess},
 };
@@ -133,6 +134,11 @@ impl Review {
         if tx.compute_txid() != payment.psbt.unsigned_tx.compute_txid() {
             return Err(STALE.into());
         }
+        spend_policy::bitcoin(
+            payment.send_value_sat,
+            u64::from(payment.fee),
+            tx.vsize() as u64,
+        )?;
         Ok(tx)
     }
 }
@@ -160,7 +166,11 @@ fn describe(payment: &BuildTxResult, network: Network, account: u32) -> Result<S
     {
         return Err(STALE.into());
     }
-    let rate = fee as f64 / estimate_taproot_vbytes(tx.input.len(), tx.output.len()) as f64;
+    // Minimum witness for the supported key-path spends. Also check the
+    // exact serialized size before returning a signed transaction.
+    let vbytes = (tx.weight().to_wu() + 2 + 66 * tx.input.len() as u64).div_ceil(4);
+    spend_policy::bitcoin(payment.send_value_sat, fee, vbytes)?;
+    let rate = fee as f64 / vbytes as f64;
     let mut lines = vec![format!(
         "Network: {network}\nAccount: {account}\nMiner fee: {fee} sat\nEstimated rate: {rate:.2} sat/vB"
     )];
