@@ -475,7 +475,7 @@ async fn plain_payment_rechecks_recipient_code_before_signing() {
 }
 
 #[tokio::test]
-async fn relay_deposit_recovers_unpublished_hash_after_restart() {
+async fn unverified_relay_is_blocked_and_native_payment_recovers_after_restart() {
     let path = std::env::temp_dir().join(format!(
         "satellion-recovery-{}.sqlite",
         rand::random::<u128>()
@@ -496,71 +496,24 @@ async fn relay_deposit_recovers_unpublished_hash_after_restart() {
     .into();
 
     let call = wallet.payment(1, depository, &deposit);
-    // An allowed selector still needs a successful simulation.
-    provider
-        .anvil_set_code(depository, Bytes::from_static(&[0x60, 0, 0x60, 0, 0xfd]))
-        .await
-        .unwrap();
-
     assert!(
         wallet
             .prepare(&call)
             .await
-            .is_err_and(|error| error.contains("RPC could not simulate"))
+            .is_err_and(|e| e.contains("destination terms"))
     );
-    // Stand in for the payable Relay depository and record the approved ETH amount.
-    provider
-        .anvil_set_code(depository, Bytes::from_static(&[0x34, 0x60, 0, 0x55, 0]))
-        .await
-        .unwrap();
-
-    let call = wallet.payment(2, depository, &deposit);
-    let review = wallet.prepare(&call).await.unwrap();
+    let recipient = Address::repeat_byte(3);
+    let data = Bytes::new();
+    let call = wallet.payment(2, recipient, &data);
     let topic = &call.topic;
-    assert_eq!(review.title, "Deposit into Relay");
-    assert_eq!(
-        review.target.as_deref(),
-        Some(depository.to_checksum(None).as_str())
-    );
-    assert_eq!(review.value_eth.as_deref(), Some("0.000000000000000007"));
-    assert!(review.fee_eth.is_some());
-    assert!(
-        review
-            .fields
-            .iter()
-            .any(|(label, _)| label.starts_with("Simulat"))
-    );
-    let outcome = wallet
-        .approve(&call, async |approval| {
-            let description = approval.description();
-            assert!(
-                description
-                    .starts_with("Deposit amount: 0.000000000000000007 ETH\nRelay depositor: ")
-            );
-            assert!(description.contains(&format!("Relay order ID: {order}")));
-            Ok(true)
-        })
-        .await
-        .unwrap();
-    let WalletConnectOutcome::Submitted { hash } = outcome else {
-        panic!("expected submitted deposit, got {outcome:?}");
-    };
+    let review = wallet.prepare(&call).await.unwrap();
+    assert_eq!(review.title, "Send ETH");
+    let hash = wallet.submit(&call).await;
     provider.anvil_mine(Some(1), None).await.unwrap();
-    let receipt = provider
-        .get_transaction_receipt(hash.parse().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(receipt.status());
-    assert_eq!(receipt.to, Some(depository));
     assert_eq!(
-        provider
-            .get_storage_at(depository, U256::ZERO)
-            .await
-            .unwrap(),
+        provider.get_balance(recipient).await.unwrap(),
         U256::from(7)
     );
-
     let native_hash = hash.parse().unwrap();
     {
         let mut sk = wallet.sk.lock().await;
@@ -592,12 +545,12 @@ async fn relay_deposit_recovers_unpublished_hash_after_restart() {
         3,
         "eth_sendTransaction",
         json!([{
-            "from":address,"to":depository,"data":deposit,"value":"0x7","nonce":"0x0"
+            "from":address,"to":recipient,"data":data,"value":"0x7","nonce":"0x0"
         }]),
     );
     let error = wallet.prepare(&stale).await.err().expect("stale nonce");
     assert!(error.contains("nonce") && error.contains(&hash));
-    let repeat = wallet.payment(4, depository, &deposit);
+    let repeat = wallet.payment(4, recipient, &data);
     let review = wallet.prepare(&repeat).await.unwrap();
     assert!(
         review
@@ -653,7 +606,7 @@ async fn relay_deposit_recovers_unpublished_hash_after_restart() {
         .unwrap();
     super::retry::published(&wallet.db, address, published_hash).unwrap();
 
-    let blocked = wallet.payment(5, depository, &deposit);
+    let blocked = wallet.payment(5, recipient, &data);
     let review = wallet.prepare(&blocked).await.unwrap();
     assert!(review.fields.contains(&(
         "Previous response".into(),

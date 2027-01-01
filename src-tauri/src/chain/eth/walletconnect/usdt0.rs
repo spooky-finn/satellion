@@ -95,7 +95,7 @@ pub(super) fn review_send(
     if params.to[..12] != [0; 12] || recipient.is_zero() {
         return Err("Invalid HyperEVM recipient".into());
     }
-    if params.amountLD.is_zero() || params.minAmountLD > params.amountLD {
+    if params.minAmountLD.is_zero() || params.minAmountLD > params.amountLD {
         return Err("Invalid USDT0 bridge amount or minimum received".into());
     }
     if call.refundAddress != sender || call.fee.nativeFee != value || !call.fee.lzTokenFee.is_zero()
@@ -128,9 +128,6 @@ pub(super) fn review_send(
             sender.to_checksum(None),
         ),
     ]);
-    if params.minAmountLD.is_zero() {
-        review.warn("This bridge transaction specifies no minimum receive amount.");
-    }
     if let Some(amount) = options.native_drop {
         review.fields.push((
             "Requested destination gas drop".into(),
@@ -279,6 +276,10 @@ mod tests {
         assert!(review(MAINNET_ID, &calldata, value + U256::ONE).is_err());
 
         let invalid_params = [
+            SendParam {
+                minAmountLD: U256::ZERO,
+                ..call.sendParam.clone()
+            },
             SendParam {
                 dstEid: 30110,
                 ..call.sendParam.clone()

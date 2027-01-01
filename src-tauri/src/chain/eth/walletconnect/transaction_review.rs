@@ -33,7 +33,7 @@ pub(super) enum TransactionPolicy {
     },
     /// Relay calldata does not describe settlement. Show origin-chain events
     /// only.
-    Simulate,
+    UnverifiedRelay,
     Usdt0Bridge,
 }
 
@@ -60,7 +60,7 @@ pub(super) async fn review_transaction(
     review.target = Some(target.to_checksum(None));
 
     if relay_bridge::review_deposit(review, chain, target, input, value, address).await? {
-        return Ok(TransactionPolicy::Simulate);
+        return Ok(TransactionPolicy::UnverifiedRelay);
     }
     if usdt0::review_send(review, chain, target, input, value, address)? {
         return Ok(TransactionPolicy::Usdt0Bridge);
@@ -288,7 +288,7 @@ mod tests {
             let policy = review_transaction(&provider, &tx, &mut review, MAINNET_ID, sender)
                 .await
                 .unwrap();
-            assert_eq!(policy, TransactionPolicy::Simulate);
+            assert_eq!(policy, TransactionPolicy::UnverifiedRelay);
             assert_eq!(review.title, "Deposit into Relay");
             assert!(
                 review
