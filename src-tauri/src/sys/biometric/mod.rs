@@ -30,10 +30,14 @@ use unsupported as storage;
 /// Wallet passphrase as held by callers of this module.
 pub type Passphrase = SecretBox<String>;
 
-/// True when the current device can perform biometric (or device-passcode)
-/// authentication.
-pub fn is_supported() -> bool {
-    auth::is_supported()
+/// Distinguish absent hardware from a build that cannot use the protected store.
+pub fn is_supported() -> Result<bool, BiometricError> {
+    if !auth::is_supported() {
+        return Ok(false);
+    }
+    #[cfg(target_os = "macos")]
+    storage::require_access()?;
+    Ok(true)
 }
 
 /// True when the user has enrolled `wallet_name` for biometric unlock.
@@ -45,7 +49,7 @@ pub fn is_enabled(wallet_name: &str) -> Result<bool, BiometricError> {
 /// Persist `passphrase` so future calls to [`prompt_unlock`] can recover it
 /// after biometric authentication. Overwrites any prior entry.
 pub fn enable(wallet_name: &str, passphrase: &Passphrase) -> Result<(), BiometricError> {
-    if !is_supported() {
+    if !is_supported()? {
         return Err(BiometricError::NotSupported);
     }
     storage::store(wallet_name, passphrase.expose_secret().as_bytes())
@@ -58,7 +62,7 @@ pub fn disable(wallet_name: &str) -> Result<(), BiometricError> {
 
 /// The Keychain read itself must perform authentication.
 pub async fn prompt_unlock(wallet_name: &str) -> Result<Passphrase, BiometricError> {
-    if !is_supported() {
+    if !is_supported()? {
         return Err(BiometricError::NotSupported);
     }
     let wallet = wallet_name.to_string();

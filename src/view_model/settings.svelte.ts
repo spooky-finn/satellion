@@ -23,6 +23,10 @@ export class SettingsVM {
     return this.biometric.is_supported
   }
 
+  get biometric_notice(): string {
+    return this.wallet.name ? this.biometric.notice_for(this.wallet.name) : ''
+  }
+
   get biometric_enabled(): boolean {
     return this.wallet.name
       ? this.biometric.is_enabled_for(this.wallet.name)

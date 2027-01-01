@@ -295,7 +295,7 @@ pub async fn unlock_wallet_with_biometric(
 #[tauri::command]
 #[tracing::instrument(name = "is_biometric_unlock_supported", skip_all)]
 pub async fn is_biometric_unlock_supported() -> Result<bool, String> {
-    Ok(biometric::is_supported())
+    biometric::is_supported().map_err(Into::into)
 }
 
 #[specta]

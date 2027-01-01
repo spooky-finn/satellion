@@ -85,6 +85,9 @@
         save()
       }}
     >
+      {#if s.biometric_notice}
+        <p role="status" class="muted">{s.biometric_notice}</p>
+      {/if}
       {#if s.biometric_supported}
         <BiometricSetting {s} />
       {/if}

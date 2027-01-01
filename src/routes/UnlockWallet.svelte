@@ -53,7 +53,11 @@
       {#key unlock.target_wallet}
         <PassphraseForm {unlock} onsubmit={() => page.passwordUnlock()} />
       {/key}
-      {#if biometric.is_enabled_for(unlock.target_wallet)}
+      {#if biometric.notice_for(unlock.target_wallet)}
+        <p class="muted" role="status">
+          {biometric.notice_for(unlock.target_wallet)}
+        </p>
+      {:else if biometric.is_enabled_for(unlock.target_wallet)}
         <button
           class="btn btn-sm preset-tonal-surface"
           onclick={() => page.biometricUnlock()}

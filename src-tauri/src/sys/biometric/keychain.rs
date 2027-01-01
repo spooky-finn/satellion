@@ -4,9 +4,16 @@
 use super::BiometricError;
 use crate::persistence::WalletRepository;
 use core_foundation::{
-    base::TCFType, boolean::CFBoolean, dictionary::CFDictionary, string::CFString,
+    base::{CFType, TCFType},
+    boolean::CFBoolean,
+    dictionary::CFDictionary,
+    string::CFString,
 };
-use core_foundation_sys::base::{CFRelease, CFTypeRef};
+use core_foundation_sys::{
+    base::{CFAllocatorRef, CFRelease, CFTypeRef},
+    error::CFErrorRef,
+    string::CFStringRef,
+};
 use security_framework::{
     access_control::{ProtectionMode, SecAccessControl},
     passwords::{
@@ -27,6 +34,52 @@ const PROTECTED: &str = "com.satelliondao.satellion.wallet-passphrase.v2.debug";
 const LEGACY: &str = "com.satelliondao.satellion.wallet-passphrase";
 #[cfg(not(debug_assertions))]
 const PROTECTED: &str = "com.satelliondao.satellion.wallet-passphrase.v2";
+
+const UNAVAILABLE: &str = "Touch ID is unavailable in this build. Use your vault password. Keep any existing Keychain entry.";
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecTaskCreateFromSelf(allocator: CFAllocatorRef) -> CFTypeRef;
+    fn SecTaskCopyValueForEntitlement(
+        task: CFTypeRef,
+        name: CFStringRef,
+        error: *mut CFErrorRef,
+    ) -> CFTypeRef;
+}
+
+// An ad hoc build can get errSecItemNotFound for metadata queries even when
+// it cannot add items. Check the actual app identity before offering enrollment.
+// The Keychain still enforces access groups and user presence on each operation.
+pub(super) fn require_access() -> Result<(), BiometricError> {
+    let unavailable = || BiometricError::Backend(UNAVAILABLE.into());
+    let name = CFString::new("com.apple.application-identifier");
+    // SAFETY: both Create/Copy results are owned Core Foundation references.
+    // Wrap each non-null result exactly once and keep the task and key alive.
+    let value = unsafe {
+        let task = SecTaskCreateFromSelf(std::ptr::null());
+        if task.is_null() {
+            return Err(unavailable());
+        }
+        let task = CFType::wrap_under_create_rule(task);
+        let value = SecTaskCopyValueForEntitlement(
+            task.as_CFTypeRef(),
+            name.as_concrete_TypeRef(),
+            std::ptr::null_mut(),
+        );
+        if value.is_null() {
+            return Err(unavailable());
+        }
+        CFType::wrap_under_create_rule(value)
+    };
+    let identifier = value.downcast_into::<CFString>().ok_or_else(unavailable)?;
+    if !identifier
+        .to_string()
+        .ends_with(".com.satelliondao.satellion")
+    {
+        return Err(unavailable());
+    }
+    Ok(())
+}
 
 fn protected(wallet: &str) -> PasswordOptions {
     let canonical = WalletRepository::sanitize_filename(wallet);
@@ -50,9 +103,29 @@ pub fn store(wallet: &str, password: &[u8]) -> Result<(), BiometricError> {
     let mut opts = protected(wallet);
     opts.set_access_control(acl);
     opts.set_label(&format!("Satellion wallet: {wallet}"));
-    delete(wallet)?;
-    set_generic_password_options(password, opts)
-        .map_err(|e| BiometricError::Backend(format!("Cannot store protected credential: {e}")))
+    enroll(
+        || {
+            set_generic_password_options(password, opts).map_err(|e| {
+                BiometricError::Backend(format!("Cannot store protected credential: {e}"))
+            })
+        },
+        || contains(protected(wallet)),
+        || remove_legacy(wallet),
+    )
+}
+
+fn enroll(
+    store: impl FnOnce() -> Result<(), BiometricError>,
+    verify: impl FnOnce() -> Result<bool, BiometricError>,
+    cleanup: impl FnOnce() -> Result<(), BiometricError>,
+) -> Result<(), BiometricError> {
+    store()?;
+    if !verify()? {
+        return Err(BiometricError::Backend(
+            "Protected credential could not be confirmed. The old Keychain entry was kept.".into(),
+        ));
+    }
+    cleanup()
 }
 
 pub fn read(wallet: &str) -> Result<Vec<u8>, BiometricError> {
@@ -64,12 +137,18 @@ pub fn read(wallet: &str) -> Result<Vec<u8>, BiometricError> {
 }
 
 pub fn delete(wallet: &str) -> Result<(), BiometricError> {
+    require_access()?;
+    remove(|| protected(wallet))?;
+    remove_legacy(wallet)
+}
+
+fn remove_legacy(wallet: &str) -> Result<(), BiometricError> {
     remove(|| legacy(wallet))?;
     let canonical = WalletRepository::sanitize_filename(wallet);
     if canonical != wallet {
         remove(|| legacy(&canonical))?;
     }
-    remove(|| protected(wallet))
+    Ok(())
 }
 
 fn remove(options: impl Fn() -> PasswordOptions) -> Result<(), BiometricError> {
@@ -97,7 +176,7 @@ fn require_absent(present: bool) -> Result<(), BiometricError> {
 pub fn has(wallet: &str) -> Result<bool, BiometricError> {
     let canonical = WalletRepository::sanitize_filename(wallet);
     if contains(legacy(wallet))? || (wallet != canonical && contains(legacy(&canonical))?) {
-        return Err(BiometricError::Backend("An old Keychain password needs removal. Unlock manually and enable Touch ID again, or remove the old entry in Keychain Access.".into()));
+        return Err(BiometricError::Backend("This wallet has an older Touch ID setup. Use your vault password, then set up Touch ID in Settings.".into()));
     }
     contains(protected(wallet))
 }
@@ -119,7 +198,7 @@ fn contains(mut opts: PasswordOptions) -> Result<bool, BiometricError> {
     match status {
         0 => Ok(true),
         s if s == errSecItemNotFound => Ok(false),
-        -34018 => Err(BiometricError::Backend("This app build lacks access to the protected Keychain. Use a provisioned build for Touch ID.".into())),
+        -34018 => Err(BiometricError::Backend(UNAVAILABLE.into())),
         other => Err(BiometricError::Backend(format!(
             "Keychain status unavailable ({other})"
         ))),
@@ -129,6 +208,61 @@ fn contains(mut opts: PasswordOptions) -> Result<bool, BiometricError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_enrollment_preserves_legacy_credentials() {
+        use std::cell::Cell;
+        let removed = Cell::new(false);
+        for failure in 0..3 {
+            let result = enroll(
+                || {
+                    if failure == 0 {
+                        Err(BiometricError::NotSupported)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    if failure == 1 {
+                        Err(BiometricError::NotSupported)
+                    } else {
+                        Ok(false)
+                    }
+                },
+                || {
+                    removed.set(true);
+                    Ok(())
+                },
+            );
+            assert!(
+                !removed.get(),
+                "removed a credential before its replacement was confirmed"
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn successful_enrollment_checks_the_protected_item_before_cleanup() {
+        use std::cell::Cell;
+        let step = Cell::new(0);
+        enroll(
+            || {
+                assert_eq!(step.replace(1), 0);
+                Ok(())
+            },
+            || {
+                assert_eq!(step.replace(2), 1);
+                Ok(true)
+            },
+            || {
+                assert_eq!(step.replace(3), 2);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(step.get(), 3);
+    }
 
     #[test]
     fn deletion_requires_confirmed_absence() {
