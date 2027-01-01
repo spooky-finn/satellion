@@ -25,6 +25,7 @@ async function propose(requiredNamespaces = {}, optionalNamespaces = {}) {
   return new Proposal(
     {
       id: 1,
+      verifyContext: { verified: { validation: 'VALID', origin: 'https://example.test' } },
       params: {
         proposer: {
           metadata: { name: 'Example', url: 'https://example.test' },
@@ -288,6 +289,7 @@ test('expired sessions release proposal capacity and approved SDK expiry reaches
   }
   handlers.proposal(relay, {
     id: 3,
+    verifyContext: { verified: { validation: 'VALID', origin: 'https://verified.test' } },
     params: {
       pairingTopic,
       proposer: { metadata: peer },
@@ -302,8 +304,8 @@ test('expired sessions release proposal capacity and approved SDK expiry reaches
       topic,
       address,
       expires_at: expiry,
-      origin: 'https://unverified.test',
-      sdk_verified_origin: null,
+      origin: 'https://verified.test',
+      sdk_verified_origin: 'https://verified.test',
       chains: [{ id: 1, methods: ['personal_sign'], events: [] }],
     },
   ])

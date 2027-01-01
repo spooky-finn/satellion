@@ -32,7 +32,7 @@ fn request(topic: &str, id: u32, expires_at: u32) -> WalletConnectRequest {
         handle: format!("{id:032x}"),
         chain: 1,
         method: "sign".into(),
-        verified_origin: None,
+        verified_origin: Some("https://swap.example".into()),
         params_json: "[]".into(),
         expires_at,
     }
@@ -171,16 +171,16 @@ fn request_verification_requires_matching_sdk_origins_and_normalizes_default_por
     };
     let peer = display(&mut state, &request);
     assert!(peer.contains("https://swap.example"));
-    assert!(peer.contains("wallet UI reports WalletConnect Verify match"));
+    assert!(peer.contains("WalletConnect Verify via isolated SDK"));
     request.id = "2".into();
     request.verified_origin = None;
-    assert!(display(&mut state, &request).contains("unverified"));
+    assert!(state.begin_request(&request, ACCOUNT, 1).is_err());
     state.disconnect(&topic);
     let metadata_claim = serde_json::from_value(json!({
         "topic": topic, "address": ACCOUNT.to_string(), "origin": "https://swap.example", "verified": true,
         "expires_at": 121, "chains": [{"id": 1, "methods": ["sign"], "events": []}],
     })).unwrap();
-    state.authorize(metadata_claim, ACCOUNT, 1).unwrap();
+    assert!(state.authorize(metadata_claim, ACCOUNT, 1).is_err());
     request.verified_origin = Some("https://swap.example".into());
-    assert!(display(&mut state, &request).contains("unverified"));
+    assert!(state.begin_request(&request, ACCOUNT, 1).is_err());
 }

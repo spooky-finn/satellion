@@ -99,7 +99,7 @@ async fn session_expiry_during_confirmation_prevents_signing_and_releases_capaci
     let topic = format!("{:064x}", 1);
     let request: WalletConnectRequest = serde_json::from_value(json!({
         "topic": topic, "id": "1", "handle": "1".repeat(32), "chain": 1,
-        "method": "personal_sign", "params_json": json!(["0x616263", address]).to_string(),
+        "verified_origin": "https://swap.example", "method": "personal_sign", "params_json": json!(["0x616263", address]).to_string(),
         "expires_at": deadline + 120,
     }))
     .unwrap();
@@ -378,8 +378,8 @@ async fn allowance_is_single_use_and_invalidates_an_ordinary_transfer_nonce() {
                 format!("Spender: {}", adapter.to_checksum(None))
             );
             assert!(description.contains(
-            "Requesting dApp: https://swap.example (wallet UI reports WalletConnect Verify match)"
-        ));
+                "Requesting dApp: https://swap.example (WalletConnect Verify via isolated SDK)"
+            ));
             approval.ensure_active()?;
             Ok(true)
         })
