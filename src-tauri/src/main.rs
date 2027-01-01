@@ -26,9 +26,19 @@ pub async fn main() {
     let tx_repository = TxRepository::new(db.clone());
     let wallet_keeper = WalletKeeper::default();
     let config = Config::new();
+    let eth_provider = match eth::select_provider(config.clone()) {
+        Ok(provider) => provider,
+        Err(reason) => {
+            rfd::MessageDialog::new()
+                .set_title("Check Satellion network settings")
+                .set_description(format!(
+                    "{reason}. Correct the active config.json before restarting."
+                ))
+                .show();
+            return;
+        }
+    };
     let tor = sys::tor::start_blocking(&config.tor);
-
-    let eth_provider = eth::select_provider(config.clone());
     let eth_batch_provider = eth::new_provider_batched(eth_provider.clone());
     let erc20_retriever = eth::Erc20Retriever::new(eth_provider.clone());
     let tx_builder = eth::TxBuilder::new(eth_batch_provider);
@@ -74,6 +84,7 @@ pub async fn main() {
         .expect("error while running tauri application");
 }
 
+#[cfg(debug_assertions)]
 fn enable_devtools() -> bool {
     std::env::var("DEVTOOLS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

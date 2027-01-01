@@ -380,13 +380,60 @@ pub async fn get_config_schema() -> Result<String, String> {
 #[tauri::command]
 #[tracing::instrument(name = "set_config", skip_all, err)]
 pub async fn set_config(
+    app: tauri::AppHandle,
     input: Config,
     relay: tauri::State<'_, RelayHost>,
     config: tauri::State<'_, Mutex<Config>>,
     sk: tauri::State<'_, SK>,
 ) -> Result<WalletConnectConfigChange, String> {
     let mut config = config.lock().await;
-    if input.tor.enabled || input.eth.anvil {
+    let endpoint = eth::endpoint(&input.eth.rpc_url)?;
+    if input.eth.anvil && (!cfg!(debug_assertions) || input.tor.enabled) {
+        return Err("Anvil requires a development build without Tor".into());
+    }
+    if input.tor.enabled {
+        eth::tor_address(&input.tor.socks5_proxy)?;
+    }
+    if input
+        .btc
+        .electrum_server
+        .as_ref()
+        .is_some_and(|server| server.contains(char::is_control))
+    {
+        return Err("Invalid Bitcoin server".into());
+    }
+    let restart = input.eth.rpc_url != config.eth.rpc_url
+        || input.eth.anvil != config.eth.anvil
+        || input.tor.enabled != config.tor.enabled
+        || input.tor.socks5_proxy != config.tor.socks5_proxy
+        || input.btc.electrum_server != config.btc.electrum_server
+        || input.btc.regtest != config.btc.regtest;
+    if restart {
+        let detail = format!(
+            "Ethereum RPC origin: {}\nBitcoin server: {}\nTor: {}\nAnvil: {}\nRegtest: {}\nThe wallet will lock and restart to replace all network clients.",
+            endpoint.origin().ascii_serialization(),
+            input.btc.electrum_server.as_deref().unwrap_or("Default"),
+            if input.tor.enabled {
+                &input.tor.socks5_proxy
+            } else {
+                "Disabled"
+            },
+            input.eth.anvil,
+            input.btc.regtest
+        );
+        if !crate::native_approval::confirm(
+            &app,
+            "Change network settings",
+            &detail,
+            "Save and restart",
+            || Ok(()),
+        )
+        .await?
+        {
+            return Err("Network settings unchanged".into());
+        }
+    }
+    if restart || input.tor.enabled || input.eth.anvil {
         relay.retire(None, &sk).await?;
     }
     input.save()?;
@@ -395,6 +442,10 @@ pub async fn set_config(
         sk.lock().await.clear_walletconnect();
     }
     *config = input;
+    if restart {
+        sk.lock().await.terminate();
+        app.request_restart();
+    }
     Ok(change)
 }
 

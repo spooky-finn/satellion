@@ -38,6 +38,7 @@ impl Erc20Retriever {
     }
 
     pub async fn token_info(&self, token_address: Address) -> Result<Token, String> {
+        super::provider::require_chain(&self.provider, 1).await?;
         let erc20 = new_contract_api(self.provider.clone(), token_address);
         let symbol_result = erc20
             .symbol()
@@ -112,7 +113,7 @@ mod tests {
         let tokens: Lazy<Vec<Token>> = Lazy::<Vec<Token>>::new(|| vec![USDC.clone(), USDT.clone()]);
         let address = Address::from_str("d8da6bf26964af9d7eed9e03e53415d37aa96045").unwrap();
 
-        let retriver = Erc20Retriever::new(select_provider(get_config()));
+        let retriver = Erc20Retriever::new(select_provider(get_config()).unwrap());
         let result = retriver.balances(address, tokens.to_vec()).await;
         assert!(result.is_ok(), "get_balances should not error");
         println!("res {:?}", result);
@@ -136,7 +137,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_token_info() {
-        let retriver = Erc20Retriever::new(select_provider(get_config()));
+        let retriver = Erc20Retriever::new(select_provider(get_config()).unwrap());
         let token = retriver
             .token_info(USDC.address)
             .await

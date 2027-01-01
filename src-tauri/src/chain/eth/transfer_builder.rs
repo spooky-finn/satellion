@@ -178,6 +178,9 @@ impl TxBuilder {
     }
 
     async fn get_tx_count(&self, address: Address) -> Result<u64, TransferBuilderError> {
+        super::provider::require_chain(&self.provider, ETH_CHAIN_ID as u32)
+            .await
+            .map_err(TransferBuilderError::NodeQuery)?;
         self.provider
             .get_transaction_count(address)
             .pending()
