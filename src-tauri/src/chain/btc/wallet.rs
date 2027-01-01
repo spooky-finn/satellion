@@ -8,10 +8,10 @@ use shush_rs::ExposeSecret;
 use crate::{
     chain::btc::{
         account::Account,
+        approval::PendingSpend,
         dtos::{AccountSummary, BitcoinUnlock},
         key_derivation::{Change, KeyDerivationPath, Proposal},
         providers::btc_node::{BtcNode, select_btc_server},
-        tx_builder::BuildTxResult,
     },
     chain_trait::{AccountIndex, SecureKey},
     config::Config,
@@ -42,7 +42,7 @@ pub struct BitcoinWallet {
     pub accounts: Vec<Account>,
     pub server: BtcNode,
     pub config: Config,
-    pub pending_tx: Option<BuildTxResult>,
+    pub(super) pending_tx: Option<PendingSpend>,
 }
 
 impl BitcoinWallet {
@@ -135,7 +135,12 @@ impl BitcoinWallet {
         next_index
     }
 
+    pub(crate) fn discard_review(&mut self) {
+        self.pending_tx = None;
+    }
+
     pub fn switch_account(&mut self, account: AccountIndex) {
+        self.pending_tx = None;
         self.active_account = account;
     }
 

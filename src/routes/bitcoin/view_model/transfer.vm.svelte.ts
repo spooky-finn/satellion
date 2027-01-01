@@ -119,7 +119,9 @@ export class TransferVM {
     this.error = undefined
 
     try {
-      this.broadcast_result = await commands.broadcastTx({}).then(unwrap_result)
+      this.broadcast_result = await commands
+        .broadcastTx({ handle: this.estimateion.handle })
+        .then(unwrap_result)
       this.state = TransferState.Result
     } catch (error) {
       this.error = String(error)

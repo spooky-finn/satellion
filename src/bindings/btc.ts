@@ -115,10 +115,10 @@ export type ActiveAccountView = { index: number;
  * main external address to accept payments
  */
 address: string; total_balance: string; utxo: UtxoView[] }
-export type BroadcastTxRequest = Record<string, never>
+export type BroadcastTxRequest = { handle: string }
 export type BroadcastTxResponse = { tx_id: string }
 export type BuildTxRequest = { sweep: boolean; value: string; recipient: string; utxo_selection_method: UtxoSelectionStrategy }
-export type BuildTxResponse = { recipient: string; amount: string; total: string; fee: number }
+export type BuildTxResponse = { handle: string; recipient: string; amount: string; total: string; fee: number }
 export type BumpFeeRequest = { 
 /**
  * Txid of the unconfirmed transaction whose fee we're bumping.

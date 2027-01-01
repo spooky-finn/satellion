@@ -98,6 +98,7 @@ pub async fn get_wallets(
 pub async fn switch_blockchain(chain: BlockChain, sk: tauri::State<'_, SK>) -> Result<(), String> {
     let mut sk = sk.lock().await;
     let wallet = sk.wallet()?;
+    wallet.btc.discard_review();
     wallet.last_used_chain = chain;
     wallet.persist()?;
     Ok(())
@@ -137,7 +138,10 @@ pub async fn switch_account(
     let wallet = sk.wallet()?;
     let eth_account_changed = chain == BlockChain::Ethereum && wallet.eth.active_account != account;
     match chain {
-        BlockChain::Bitcoin => wallet.btc.active_account = account,
+        BlockChain::Bitcoin => {
+            wallet.btc.get_account(account)?;
+            wallet.btc.switch_account(account)
+        }
         BlockChain::Ethereum => wallet.eth.switch_account(account)?,
     }
     let result = wallet.persist();

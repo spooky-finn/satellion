@@ -22,6 +22,7 @@ pub struct BuildTxRequest {
 
 #[derive(Type, Serialize)]
 pub struct BuildTxResponse {
+    pub handle: String,
     pub recipient: String,
     pub amount: String,
     pub total: String,
@@ -29,7 +30,9 @@ pub struct BuildTxResponse {
 }
 
 #[derive(Type, Deserialize)]
-pub struct BroadcastTxRequest {}
+pub struct BroadcastTxRequest {
+    pub handle: String,
+}
 
 #[derive(Type, Serialize)]
 pub struct BroadcastTxResponse {
