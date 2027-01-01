@@ -1,4 +1,7 @@
-use std::str::FromStr;
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+};
 
 use bitcoin::{
     TxOut, Txid,
@@ -121,6 +124,47 @@ impl ElectrumAdapter {
                 });
             }
         }
+        // The listunspent response is only an index. Check the referenced
+        // transactions before trusting amounts or deriving signing inputs.
+        let mut seen = HashSet::new();
+        let mut transactions = HashSet::new();
+        for coin in &all {
+            if !seen.insert((coin.tx_id, coin.vout)) {
+                return Err("Duplicate Electrum output".into());
+            }
+            transactions.insert(coin.tx_id);
+        }
+        let ids: Vec<_> = transactions.into_iter().collect();
+        let mut previous = HashMap::new();
+        for chunk in ids.chunks(8) {
+            let raw = self
+                .client
+                .batch(
+                    chunk
+                        .iter()
+                        .map(|id| ("blockchain.transaction.get", vec![json!(id.to_string())]))
+                        .collect(),
+                )
+                .await?;
+            for (id, value) in chunk.iter().zip(raw) {
+                let hex = value.as_str().ok_or("Invalid previous transaction")?;
+                let tx: bitcoin::Transaction = bitcoin::consensus::encode::deserialize_hex(hex)
+                    .map_err(|_| "Invalid previous transaction")?;
+                if tx.compute_txid() != *id {
+                    return Err("Previous transaction ID mismatch".into());
+                }
+                previous.insert(*id, tx);
+            }
+        }
+        for coin in &all {
+            if previous
+                .get(&coin.tx_id)
+                .and_then(|tx| tx.output.get(coin.vout as usize))
+                != Some(&coin.output)
+            {
+                return Err("Electrum output does not match its previous transaction".into());
+            }
+        }
         Ok(all)
     }
 
@@ -130,9 +174,13 @@ impl ElectrumAdapter {
             .client
             .request("blockchain.transaction.broadcast", vec![json!(hex)])
             .await?;
-        raw.as_str()
-            .map(|s| s.to_string())
-            .ok_or_else(|| "unexpected broadcast response".to_string())
+        let expected = tx.compute_txid();
+        if raw.as_str().and_then(|s| s.parse::<Txid>().ok()) != Some(expected) {
+            return Err(format!(
+                "Broadcast uncertain. Check transaction {expected} before retrying."
+            ));
+        }
+        Ok(expected.to_string())
     }
 }
 
