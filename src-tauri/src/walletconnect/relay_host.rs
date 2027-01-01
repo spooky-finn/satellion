@@ -64,7 +64,7 @@ impl RelayHost {
         Ok((access.as_ref().clone(), origin, storage))
     }
 
-    pub(super) async fn take_request(&self, request: &WalletConnectRequest) -> Result<(), String> {
+    pub(super) async fn take_request(&self, request: &WalletConnectRequest) -> Result<u32, String> {
         let mut current = self.0.lock().await;
         Host::active(&mut current, None)?.1.take_request(request)
     }

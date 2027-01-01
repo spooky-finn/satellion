@@ -99,7 +99,7 @@ async fn session_expiry_during_confirmation_prevents_signing_and_releases_capaci
     let topic = format!("{:064x}", 1);
     let request: WalletConnectRequest = serde_json::from_value(json!({
         "topic": topic, "id": "1", "handle": "1".repeat(32), "chain": 1,
-        "verified_origin": "https://swap.example", "method": "personal_sign", "params_json": json!(["0x616263", address]).to_string(),
+        "verified_origin": "https://swap.example", "method": "personal_sign", "params_json": json!([Bytes::from(login_challenge(address,1).into_bytes()), address]).to_string(),
         "expires_at": deadline + 120,
     }))
     .unwrap();
@@ -107,7 +107,9 @@ async fn session_expiry_during_confirmation_prevents_signing_and_releases_capaci
     sk.lock().await.set(session);
     let config = Mutex::new(config);
     let db = open_recovery_db(":memory:");
-    prepare_request(&request, &config, &sk, &db).await.unwrap();
+    prepare_request(&request, request.expires_at, &config, &sk, &db)
+        .await
+        .unwrap();
     let result = approve_request(
         &request.handle,
         &config,
@@ -226,7 +228,14 @@ impl TestWallet {
     }
 
     async fn prepare(&self, request: &WalletConnectRequest) -> Result<WalletConnectReview, String> {
-        prepare_request(request, &self.config, &self.sk, &self.db).await
+        prepare_request(
+            request,
+            request.expires_at,
+            &self.config,
+            &self.sk,
+            &self.db,
+        )
+        .await
     }
 
     async fn approve(
@@ -693,11 +702,32 @@ async fn requests_and_switch_targets_are_mainnet_only() {
     );
 }
 
+fn login_challenge(address: Address, id: u64) -> String {
+    let now = chrono::Utc::now();
+    let format_time =
+        |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    format!(
+        "https://swap.example:443 wants you to sign in with your Ethereum account:\n{}\n\n\nURI: https://swap.example/login\nVersion: 1\nChain ID: 1\nNonce: AbCd{id:08}\nIssued At: {}\nExpiration Time: {}",
+        address.to_checksum(None),
+        format_time(now),
+        format_time(now + chrono::Duration::seconds(120))
+    )
+}
+
 #[tokio::test]
 async fn personal_sign_respects_rejection_and_revocation() {
     let wallet = TestWallet::new(Config::default(), open_recovery_db(":memory:")).await;
-    let message_bytes = Bytes::from_static(b"WalletConnect approval test");
-    let message = |id| wallet.request(id, "personal_sign", json!([message_bytes, wallet.address]));
+    let plain = wallet.request(7, "personal_sign", json!(["0x616263", wallet.address]));
+    assert!(wallet.prepare(&plain).await.is_err());
+    let message_bytes = Bytes::from(login_challenge(wallet.address, 2).into_bytes());
+    let message = |id| {
+        let bytes = if id == 2 || id == 4 {
+            message_bytes.clone()
+        } else {
+            Bytes::from(login_challenge(wallet.address, id).into_bytes())
+        };
+        wallet.request(id, "personal_sign", json!([bytes, wallet.address]))
+    };
     let rejected = message(1);
     wallet.prepare(&rejected).await.unwrap();
     assert_eq!(
@@ -719,6 +749,20 @@ async fn personal_sign_respects_rejection_and_revocation() {
         wallet.address
     );
 
+    assert!(
+        wallet
+            .prepare(&message(4))
+            .await
+            .is_err_and(|e| e.contains("nonce"))
+    );
+    wallet.sk.lock().await.clear_walletconnect();
+    wallet.authorize().await;
+    assert!(
+        wallet
+            .prepare(&rejected)
+            .await
+            .is_err_and(|e| e.contains("Duplicate"))
+    );
     let interrupted = message(3);
     wallet.prepare(&interrupted).await.unwrap();
     assert!(
@@ -739,11 +783,7 @@ async fn sign_in_requires_matching_origin_and_a_live_handle_to_publish() {
     let address = wallet.address;
     // Exercise the full grant → preview → EIP-191 signature path with the
     // original bytes, including the explicit scheme and default HTTPS port.
-    let login = format!(
-        "https://swap.example:443 wants you to sign in with your Ethereum account:\n{}\n\n\nURI: https://swap.example/login\nVersion: 1\nChain ID: 1\nNonce: AbCd0123\nIssued At: 2025-02-17T18:00:00Z",
-        address.to_checksum(None)
-    );
-
+    let login = login_challenge(address, 14);
     let params = json!([Bytes::copy_from_slice(login.as_bytes()), address]);
     let mut unverified = wallet.request(13, "personal_sign", params.clone());
     unverified.verified_origin = None;

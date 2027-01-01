@@ -387,16 +387,18 @@ pub(super) fn review_typed_data(
 
 /// Verify a recognizable ERC-4361 login against the WalletKit session. The
 /// caller signs the original bytes, including an explicitly supplied scheme.
-pub(super) fn sign_in_origin(
+pub(super) struct Login {
+    pub(super) origin: String,
+    pub(super) nonce: String,
+    pub(super) expires_at: u32,
+}
+
+fn sign_in_origin(
     text: &str,
     sdk_origin: Option<&str>,
     signer: Address,
     chain: u32,
-) -> Result<Option<String>, String> {
-    const MARKER: &str = "wants you to sign in with your Ethereum account";
-    if !text.contains(MARKER) {
-        return Ok(None);
-    }
+) -> Result<Login, String> {
     let invalid = "Malformed Sign-In with Ethereum message";
     let (header, _) = text.split_once('\n').ok_or(invalid)?;
     let authority = header
@@ -442,7 +444,25 @@ pub(super) fn sign_in_origin(
     if !login.valid_now() {
         return Err("This sign-in request is outside its validity period".into());
     }
-    Ok(Some(origin))
+    if walletconnect_core::normalized_origin(login.uri.as_str()).as_deref() != Some(&origin) {
+        return Err("The sign-in URI must match the verified HTTPS origin".into());
+    }
+    let issued = login.issued_at.as_ref().unix_timestamp();
+    let expires = login
+        .expiration_time
+        .as_ref()
+        .ok_or("The login must expire within five minutes")?
+        .as_ref()
+        .unix_timestamp();
+    let now = i64::from(super::now());
+    if issued > now || expires <= now || expires - issued > 300 {
+        return Err("Sign-in requires a current challenge lasting at most five minutes".into());
+    }
+    Ok(Login {
+        origin,
+        nonce: login.nonce,
+        expires_at: u32::try_from(expires).map_err(|_| invalid)?,
+    })
 }
 
 fn valid_request_id(id: &str) -> bool {
@@ -465,7 +485,7 @@ pub(super) fn review_message(
     signer: Address,
     chain: u32,
     review: &mut WalletConnectReview,
-) -> Result<(), String> {
+) -> Result<Login, String> {
     if message.len() > 1024 {
         return Err("Message is too large to review safely".into());
     }
@@ -478,21 +498,16 @@ pub(super) fn review_message(
     {
         return Err("WalletConnect requires printable ASCII for personal_sign".into());
     }
-    if let Some(origin) = sign_in_origin(text, sdk_origin, signer, chain)? {
-        review.title = "Sign in with Ethereum".into();
-        review.fields.push(("Relying party".into(), origin));
-    } else {
-        review.title = "Sign message".into();
-        review.fields.push((
-            "Signature scope".into(),
-            "Any service that accepts this message can verify the signature.".into(),
-        ));
-    }
+    let login = sign_in_origin(text, sdk_origin, signer, chain)?;
+    review.title = "Sign in with Ethereum".into();
+    review
+        .fields
+        .push(("Relying party".into(), login.origin.clone()));
     review.details = Some(format!(
         "Message supplied by the dApp\n{text}\n\nExact bytes: 0x{}",
         hex::encode(message)
     ));
-    Ok(())
+    Ok(login)
 }
 
 #[cfg(test)]
@@ -613,9 +628,22 @@ mod sign_in_tests {
     use super::*;
     use alloy::primitives::Address;
 
-    const LOGIN: &str = "example.org wants you to sign in with your Ethereum account:\n0x1000000000000000000000000000000000000000\n\n\nURI: https://example.org/login\nVersion: 1\nChain ID: 1\nNonce: AbCd0123\nIssued At: 2025-02-17T18:00:00Z";
+    const TEMPLATE: &str = "example.org wants you to sign in with your Ethereum account:\n0x1000000000000000000000000000000000000000\n\n\nURI: https://example.org/login\nVersion: 1\nChain ID: 1\nNonce: AbCd0123\nIssued At: 2025-02-17T18:00:00Z";
     #[test]
     fn sign_in_binds_origin_account_and_chain() {
+        let now = chrono::Utc::now();
+        let challenge = |issued: chrono::DateTime<chrono::Utc>,
+                         expiry: chrono::DateTime<chrono::Utc>| {
+            TEMPLATE.replace(
+                "2025-02-17T18:00:00Z",
+                &format!(
+                    "{}\nExpiration Time: {}",
+                    issued.to_rfc3339(),
+                    expiry.to_rfc3339()
+                ),
+            )
+        };
+        let login = challenge(now, now + chrono::Duration::seconds(180));
         let account: Address = "0x1000000000000000000000000000000000000000"
             .parse()
             .unwrap();
@@ -625,36 +653,45 @@ mod sign_in_tests {
             Some("http://example.org"),
             Some("https://example.org:8443"),
         ] {
-            assert!(sign_in_origin(LOGIN, origin, account, 1).is_err());
+            assert!(sign_in_origin(&login, origin, account, 1).is_err());
         }
         let verified = Some("https://example.org");
         assert_eq!(
-            sign_in_origin(LOGIN, verified, account, 1)
-                .unwrap()
-                .as_deref(),
-            verified
+            sign_in_origin(&login, verified, account, 1).unwrap().origin,
+            "https://example.org"
         );
         assert!(
             sign_in_origin(
-                &LOGIN.replacen("example.org", "https://example.org:443", 1),
+                &login.replacen("example.org", "https://example.org:443", 1),
                 verified,
                 account,
                 1
             )
             .is_ok()
         );
-        assert!(sign_in_origin(LOGIN, verified, Address::ZERO, 1).is_err());
-        assert!(sign_in_origin(LOGIN, verified, account, 8453).is_err());
+        assert!(sign_in_origin(&login, verified, Address::ZERO, 1).is_err());
+        assert!(sign_in_origin(&login, verified, account, 8453).is_err());
         for malformed in [
-            LOGIN.replace("AbCd0123", "a?cd0123"),
-            LOGIN.replace("\n\n\n", "\nignored\n\n"),
-            LOGIN.replace("Version: 1", "Version: 2"),
+            TEMPLATE.to_owned(),
+            login.replace(
+                "https://example.org/login",
+                "https://other.example.org/login",
+            ),
+            challenge(now, now + chrono::Duration::seconds(301)),
+            challenge(
+                now + chrono::Duration::seconds(10),
+                now + chrono::Duration::seconds(60),
+            ),
+            challenge(
+                now - chrono::Duration::seconds(30),
+                now - chrono::Duration::seconds(2),
+            ),
+            login.replace("AbCd0123", "a?cd0123"),
+            login.replace("\n\n\n", "\nignored\n\n"),
+            login.replace("Version: 1", "Version: 2"),
         ] {
             assert!(sign_in_origin(&malformed, verified, account, 1).is_err());
         }
-        assert_eq!(
-            sign_in_origin("An ordinary\nmessage", None, account, 1).unwrap(),
-            None
-        );
+        assert!(sign_in_origin("An ordinary\nmessage", verified, account, 1).is_err());
     }
 }

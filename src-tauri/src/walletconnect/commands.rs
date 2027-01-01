@@ -155,8 +155,8 @@ pub async fn walletconnect_prepare(
     config: State<'_, Mutex<Config>>,
     sk: State<'_, SK>,
 ) -> Result<WalletConnectReview, String> {
-    hosts.take_request(&request).await?;
-    ethereum::prepare_request(&request, &config, &sk, &db).await
+    let sdk_expiry = hosts.take_request(&request).await?;
+    ethereum::prepare_request(&request, sdk_expiry, &config, &sk, &db).await
 }
 
 #[specta::specta]
