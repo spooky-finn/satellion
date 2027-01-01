@@ -27,6 +27,7 @@ export class TransferVM {
   )
   is_open = $state(false)
   utxo_selection_method = $state(UtxoSelectionMethodKind.Auto)
+  sweep = $state(false)
   transfer_amount = $state<number | undefined>(undefined)
   state = $state(TransferState.Estimate)
   broadcast_result = $state.raw<BroadcastTxResponse | undefined>(undefined)
@@ -39,6 +40,7 @@ export class TransferVM {
   }
 
   set_utxo_selection_method(method: UtxoSelectionMethodKind) {
+    this.sweep = false
     this.utxo_selection_method = method
     this.back_to_estimate()
   }
@@ -55,8 +57,9 @@ export class TransferVM {
   get valid() {
     return (
       this.address.is_valid &&
-      Number.isSafeInteger(this.transfer_amount) &&
-      (this.transfer_amount ?? 0) > 0
+      (this.sweep ||
+        (Number.isSafeInteger(this.transfer_amount) &&
+          (this.transfer_amount ?? 0) > 0))
     )
   }
 
@@ -81,11 +84,16 @@ export class TransferVM {
     try {
       this.estimateion = await commands
         .buildTx({
-          value: String(this.transfer_amount),
+          sweep: this.sweep,
+          value: this.sweep
+            ? selected
+                .reduce((sum, utxo) => sum + BigInt(utxo.value), 0n)
+                .toString()
+            : String(this.transfer_amount),
           recipient: this.address.val,
           utxo_selection_method: this.show_utxo_select_button
             ? { Manual: selected.map(utxo => utxo.utxo_id) }
-            : { Auto: this.transfer_amount! },
+            : 'Auto',
         })
         .then(unwrap_result)
       this.state = TransferState.Sending
@@ -124,6 +132,7 @@ export class TransferVM {
 
   reset() {
     this.address.reset()
+    this.sweep = false
     this.transfer_amount = undefined
     this.utxo_selection_method = UtxoSelectionMethodKind.Auto
     this.broadcast_result = undefined

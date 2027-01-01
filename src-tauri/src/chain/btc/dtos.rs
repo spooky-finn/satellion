@@ -14,6 +14,7 @@ use crate::{
 
 #[derive(Type, Deserialize)]
 pub struct BuildTxRequest {
+    pub sweep: bool,
     pub value: String,
     pub recipient: String,
     pub utxo_selection_method: UtxoSelectionStrategy,
@@ -21,6 +22,9 @@ pub struct BuildTxRequest {
 
 #[derive(Type, Serialize)]
 pub struct BuildTxResponse {
+    pub recipient: String,
+    pub amount: String,
+    pub total: String,
     pub fee: u32,
 }
 

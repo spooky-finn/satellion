@@ -87,6 +87,7 @@ async fn bitcon_e2e() -> Result<(), Box<dyn Error>> {
 
     let send_value_sat = 3010;
     let build_res = build_psbt(&BuildPsbtParams {
+        sweep: false,
         send_value_sat,
         recipient: recipient.clone(),
         utxo_selection_method: UtxoSelectionStrategy::Manual(vec![OutPointRef {
