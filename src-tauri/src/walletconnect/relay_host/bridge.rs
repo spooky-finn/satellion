@@ -68,12 +68,12 @@ impl RelayBridge {
         Approval::new(proposal, id, args, address)
     }
 
-    pub(super) fn take_request(&mut self, request: &WalletConnectRequest) -> Result<(), String> {
+    pub(super) fn take_request(&mut self, request: &WalletConnectRequest) -> Result<u32, String> {
         let key = (request.topic.clone(), request.id.clone());
         self.requests
             .remove(&key)
             .filter(|evidence| evidence.matches(request))
-            .map(|_| ())
+            .and_then(|event| u32::try_from(event.expiry).ok())
             .ok_or_else(|| "No matching verified WalletConnect request".into())
     }
 

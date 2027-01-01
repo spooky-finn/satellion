@@ -165,8 +165,14 @@ impl Approval {
                     Err(SubmissionError::Failed(message)) => Err(message),
                 };
             }
-            Action::Message(message) => {
+            Action::Message {
+                bytes: message,
+                expires_at,
+            } => {
                 self.with_signer(config, sk, |signer| {
+                    if super::now() >= *expires_at {
+                        return Err("The sign-in challenge expired".into());
+                    }
                     signer
                         .sign_message_sync(message)
                         .map_err(|_| "Could not sign the message".into())

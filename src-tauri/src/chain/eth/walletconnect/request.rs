@@ -11,7 +11,7 @@ use crate::{config::Config, db::Pool, session::SK, sys::clock};
 
 pub(super) enum Action {
     Transaction(Box<PreparedTransaction>),
-    Message(Bytes),
+    Message { bytes: Bytes, expires_at: u32 },
     TypedData(super::permit::Revocation),
     SwitchChain(u32),
 }
@@ -24,6 +24,7 @@ pub(crate) struct PreparedRequest {
 
 pub(crate) async fn prepare_request(
     request: &WalletConnectRequest,
+    sdk_expiry: u32,
     config: &Mutex<Config>,
     sk: &SK,
     db: &Pool,
@@ -47,7 +48,7 @@ pub(crate) async fn prepare_request(
         _ = access.cancelled() => Err("The wallet locked during request preparation".into()),
         _ = preparation.cancelled.cancelled() => return Err("WalletConnect request was cancelled during preparation".into()),
         _ = tokio::time::sleep(clock::until_unix_seconds(preparation.expires_at)) => Err("The WalletConnect request expired".into()),
-        result = prepare_action(request, &url, &preparation, db) => result,
+        result = prepare_action(request,sdk_expiry, &url, &preparation, db) => result,
     };
     let config = config.lock().await;
     let settings = WalletConnectConfig::enabled(&config)?;
@@ -63,11 +64,14 @@ pub(crate) async fn prepare_request(
 
 async fn prepare_action(
     request: &WalletConnectRequest,
+    sdk_expiry: u32,
     url: &str,
     preparation: &Preparation<Address>,
     db: &Pool,
 ) -> Result<PreparedRequest, String> {
     let address = preparation.address;
+    // A shorter WebView or session deadline must not shorten the replay window.
+    super::replay::reserve(db, ("request", &request.topic, &request.id), sdk_expiry)?;
     let params: Vec<Value> = serde_json::from_str(&request.params_json)
         .map_err(|_| "Invalid WalletConnect parameters")?;
     let mut review = WalletConnectReview::default();
@@ -91,14 +95,22 @@ async fn prepare_action(
                 .ok_or("Expected a hex-encoded message")?
                 .parse()
                 .map_err(|_| "Invalid hex-encoded message")?;
-            typed_data::review_message(
+            let login = typed_data::review_message(
                 &message,
                 preparation.peer.sdk_reported_origin(),
                 address,
                 request.chain,
                 &mut review,
             )?;
-            Action::Message(message)
+            super::replay::reserve(
+                db,
+                ("siwe", login.origin, address, login.nonce),
+                login.expires_at,
+            )?;
+            Action::Message {
+                bytes: message,
+                expires_at: login.expires_at,
+            }
         }
         ("eth_signTypedData_v4", [from, payload]) => {
             check_signer(from, address)?;

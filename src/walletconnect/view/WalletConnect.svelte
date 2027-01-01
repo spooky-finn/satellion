@@ -105,6 +105,9 @@
             <code>{method}</code>
             {#if method === 'eth_signTypedData_v4'}
               — USDC allowance revocations only
+            {:else if method === 'personal_sign'}
+              — Sign-In with Ethereum only. Challenges must expire within five
+              minutes.
             {:else if method === 'eth_sendTransaction'}
               — ETH and supported token transfers, allowance resets and USDT0
               bridging. New approvals require a zero allowance and are limited
