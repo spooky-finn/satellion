@@ -102,6 +102,9 @@ impl PreparedTransaction {
                 return Err("The allowance changed. Review a fresh request.".into());
             }
             TransactionPolicy::Usdt0Bridge => usdt0::recheck_send(&provider, &self.tx).await?,
+            TransactionPolicy::UnverifiedRelay => {
+                return Err("Relay settlement is unverifiable".into());
+            }
             _ => {}
         }
         Ok((provider, tx))
@@ -177,8 +180,11 @@ async fn prepare_payment(
     let provider = checked_http_provider(url, chain).await?;
     let policy =
         transaction_review::review_transaction(&provider, &tx, review, chain, address).await?;
+    if policy == TransactionPolicy::UnverifiedRelay {
+        return Err("Relay deposits require independently verified destination terms".into());
+    }
     let (tx, fee) = estimate_transaction(&provider, tx, policy).await?;
-    if policy == TransactionPolicy::Simulate {
+    if policy == TransactionPolicy::Usdt0Bridge {
         effects::review_simulated_effects(&provider, &tx, chain, review).await?;
     }
     Ok((tx, fee, policy))

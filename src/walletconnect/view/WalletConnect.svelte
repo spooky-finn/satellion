@@ -105,6 +105,10 @@
             <code>{method}</code>
             {#if method === 'eth_signTypedData_v4'}
               — USDC allowance revocations only
+            {:else if method === 'eth_sendTransaction'}
+              — ETH and supported token transfers, allowance resets and USDT0
+              bridging. New approvals require a zero allowance and are limited
+              to 1,000 USDT for the USDT0 adapter. Relay deposits are blocked.
             {/if}
           </li>
         {:else}
