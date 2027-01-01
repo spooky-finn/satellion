@@ -1,119 +1,165 @@
-name: 'publish'
-
-on:
-  - workflow_dispatch
-
-# `tauri-action` can also upload app bundles to an existing GitHub release.
-# This workflow uses different actions to create and publish the release.
-# `tauri-action` will only build and upload the app bundles to the specified release.
+name: publish
+on: workflow_dispatch
+permissions: {}
+concurrency: publish
 
 jobs:
-  create-release:
+  build:
+    if: github.ref == 'refs/heads/main'
     permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    outputs:
-      release_id: ${{ steps.create-release.outputs.result }}
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: setup node
-        uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-
-      - name: get version
-        run: echo "PACKAGE_VERSION=$(node -p "require('./package.json').version")" >> $GITHUB_ENV
-
-      - name: create release
-        id: create-release
-        uses: actions/github-script@v6
-        with:
-          script: |
-            const { data } = await github.rest.repos.createRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              tag_name: `app-v${process.env.PACKAGE_VERSION}`,
-              name: `v${process.env.PACKAGE_VERSION}`,
-              body: 'Take a look at the assets to download and install this app.',
-              draft: true,
-              prerelease: false
-            })
-            return data.id
-
-  build-tauri:
-    needs: create-release
-    permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: 'macos-latest' # for Arm based macs (M1 and above).
-            args: '--target aarch64-apple-darwin'
-          # - platform: 'macos-latest' # for Intel based macs.
-          #   args: '--target x86_64-apple-darwin'
-          - platform: 'ubuntu-22.04' # for Tauri v1 you could replace this with ubuntu-20.04.
-            args: ''
-          # - platform: 'windows-latest'
-          #   args: ''
-
-    runs-on: ${{ matrix.platform }}
+        os: [macos-15, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: setup node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          node-version: lts/*
-
-      - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          # Those targets are only used on macos runners so it's in an `if` to slightly speed up windows and linux builds.
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      - name: install dependencies (ubuntu only)
-        if: matrix.platform == 'ubuntu-22.04' # This must match the platform value defined above.
+          node-version: '24.14.0'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4, exact pnpm from packageManager
+      - id: version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$version" = "$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v3
-
-      - name: install frontend dependencies
-        run: pnpm install
-
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libsqlite3-dev
+      - run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
+          pnpm install --frozen-lockfile
+      - name: Check release dependencies
+        if: runner.os == 'Linux'
+        run: |
+          pnpm audit --prod --audit-level high
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo audit --file src-tauri/Cargo.lock
+      - name: Run offline wallet policy tests
+        run: |
+          pnpm check
+          node --experimental-strip-types --test tests/walletconnect*.test.mjs
+          cd src-tauri
+          cargo test --locked -p walletconnect-core
+          cargo test --locked --test walletconnect_permissions
+          cargo test --locked --lib mnemonic::
+          cargo test --locked --lib chain::btc::tx_builder::
+      - if: runner.os == 'macOS'
+        run: |
+          pnpm tauri build --bundles app -- --locked
+          ditto -c -k --keepParent src-tauri/target/release/bundle/macos/Satellion.app unsigned.zip
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          args: ${{ matrix.args }}
-          tagName: v__VERSION__
-          releaseName: v__VERSION__
-          assetNamePattern: '[name]_v[version]_[platform]_[arch][_setup][ext]'
+          name: unsigned-mac
+          path: unsigned.zip
+          if-no-files-found: error
+      - if: runner.os == 'Linux'
+        run: |
+          pnpm tauri build --bundles deb,appimage -- --locked
+          mkdir packages
+          cp src-tauri/target/release/bundle/deb/*.deb packages/Satellion-amd64.deb
+          cp src-tauri/target/release/bundle/appimage/*.AppImage packages/Satellion-x86_64.AppImage
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux
+          path: packages
+          if-no-files-found: error
 
-  publish-release:
+  sign:
+    needs: build
+    runs-on: macos-15
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-mac
+      - name: Sign, notarize and check the publisher
+        env:
+          PROFILE: ${{ secrets.DEVELOPER_ID_PROFILE_BASE64 }}
+          P12: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+          IDENTITY: ${{ vars.DEVELOPER_ID_IDENTITY }}
+          TEAM: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -eu
+          [[ "$IDENTITY" == "Developer ID Application: "* && "$TEAM" =~ ^[A-Z0-9]{10}$ ]]
+          ditto -x -k unsigned.zip .
+          app=Satellion.app
+          test -d "$app" && test ! -L "$app" || exit 1
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          certificate="$RUNNER_TEMP/signing.p12"
+          trap 'rm -f "$certificate"; security delete-keychain "$keychain" || true' EXIT
+          key=$(openssl rand -hex 32)
+          security create-keychain -p "$key" "$keychain"
+          security unlock-keychain -p "$key" "$keychain"
+          printf '%s' "$P12" | base64 -D > "$certificate"
+          security import "$certificate" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$key" "$keychain"
+          profile="$app/Contents/embedded.provisionprofile"
+          printf '%s' "$PROFILE" | base64 -D > "$profile"
+          security cms -D -i "$profile" -o "$RUNNER_TEMP/profile.plist"
+          identifier="$TEAM.com.satelliondao.satellion"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$RUNNER_TEMP/profile.plist")" = "$identifier"
+          plutil -create xml1 "$RUNNER_TEMP/entitlements.plist"
+          /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $identifier" "$RUNNER_TEMP/entitlements.plist"
+          /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $TEAM" "$RUNNER_TEMP/entitlements.plist"
+          /usr/libexec/PlistBuddy -c "Add :keychain-access-groups array" -c "Add :keychain-access-groups:0 string $identifier" "$RUNNER_TEMP/entitlements.plist"
+          codesign --force --entitlements "$RUNNER_TEMP/entitlements.plist" --options runtime --timestamp --keychain "$keychain" --sign "$IDENTITY" "$app"
+          codesign --verify --deep --strict "$app"
+          codesign -dv --verbose=4 "$app" 2>&1 | grep -Fx "TeamIdentifier=$TEAM"
+          ditto -c -k --keepParent "$app" submit.zip
+          xcrun notarytool submit submit.zip --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$TEAM" --wait
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute "$app"
+          ditto -c -k --keepParent "$app" Satellion-arm64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mac
+          path: Satellion-arm64.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [build, sign]
+    runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
-    runs-on: ubuntu-latest
-    needs: [create-release, build-tauri]
-
+      id-token: write
+      attestations: write
     steps:
-      - name: publish release
-        id: publish-release
-        uses: actions/github-script@v6
-        env:
-          release_id: ${{ needs.create-release.outputs.release_id }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          script: |
-            github.rest.repos.updateRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: process.env.release_id,
-              draft: false,
-              prerelease: false
-            })
+          name: linux
+          path: packages
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mac
+          path: packages
+      - working-directory: packages
+        run: sha256sum Satellion-arm64.zip Satellion-amd64.deb Satellion-x86_64.AppImage > SHA256SUMS
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: packages/SHA256SUMS
+      - working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release create "app-v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v$VERSION" --generate-notes SHA256SUMS Satellion-arm64.zip Satellion-amd64.deb Satellion-x86_64.AppImage
