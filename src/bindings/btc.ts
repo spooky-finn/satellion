@@ -117,8 +117,8 @@ export type ActiveAccountView = { index: number;
 address: string; total_balance: string; utxo: UtxoView[] }
 export type BroadcastTxRequest = Record<string, never>
 export type BroadcastTxResponse = { tx_id: string }
-export type BuildTxRequest = { value: string; recipient: string; utxo_selection_method: UtxoSelectionStrategy }
-export type BuildTxResponse = { fee: number }
+export type BuildTxRequest = { sweep: boolean; value: string; recipient: string; utxo_selection_method: UtxoSelectionStrategy }
+export type BuildTxResponse = { recipient: string; amount: string; total: string; fee: number }
 export type BumpFeeRequest = { 
 /**
  * Txid of the unconfirmed transaction whose fee we're bumping.
@@ -153,7 +153,7 @@ utxos_added: number;
 total_value_sat: string }
 export type OutPointRef = { tx_id: string; vout: number }
 export type Proposal = "segwit" | "taproot"
-export type UtxoSelectionStrategy = { Manual: OutPointRef[] } | { Auto: number }
+export type UtxoSelectionStrategy = { Manual: OutPointRef[] } | "Auto"
 export type UtxoView = { utxo_id: OutPointRef; value: string; deriv_path: string; address_label: string | null; confirmed: boolean }
 
 /** tauri-specta globals **/

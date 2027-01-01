@@ -242,6 +242,7 @@ pub async fn build_tx(
 
     let miner_fee_vbytes = estimate_fee_rate(&wallet.btc.server, &wallet.config.btc).await?;
     let pending_tx = build_psbt(&BuildPsbtParams {
+        sweep: req.sweep,
         send_value_sat,
         recipient,
         utxo_selection_method: req.utxo_selection_method,
@@ -252,10 +253,15 @@ pub async fn build_tx(
     })
     .map_err(|e| format!("failed to build PSBT: {e}"))?;
 
-    let fee = pending_tx.fee;
+    let review = BuildTxResponse {
+        recipient: pending_tx.recipient.clone().ok_or("Missing recipient")?,
+        amount: pending_tx.send_value_sat.to_string(),
+        total: (pending_tx.send_value_sat + u64::from(pending_tx.fee)).to_string(),
+        fee: pending_tx.fee,
+    };
     wallet.btc.pending_tx = Some(pending_tx);
 
-    Ok(BuildTxResponse { fee })
+    Ok(review)
 }
 
 #[specta]

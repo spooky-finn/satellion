@@ -12,12 +12,12 @@
 <h2 class="review-title">Verify transfer</h2>
 <div class="stack gap-1">
   <p class="text-sm">Recipient</p>
-  <p class="mono">{t.address.val}</p>
+  <p class="mono">{t.estimateion?.recipient}</p>
 </div>
 <div class="stack gap-1">
   <p class="text-sm">Amount</p>
   <DisplaySat
-    value={t.transfer_amount ?? 0}
+    value={t.estimateion?.amount ?? 0}
     price={btc.usd_price}
     label=""
     digits={2}
@@ -36,7 +36,7 @@
 <div class="stack gap-1">
   <p class="text-sm">Total</p>
   <DisplaySat
-    value={(t.transfer_amount ?? 0) + (t.estimateion?.fee ?? 0)}
+    value={t.estimateion?.total ?? 0}
     price={btc.usd_price}
     label=""
     digits={2}

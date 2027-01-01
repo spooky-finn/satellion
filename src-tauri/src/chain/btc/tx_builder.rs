@@ -1,5 +1,3 @@
-use std::cmp::max;
-
 use bitcoin::{
     Address, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness,
     absolute::LockTime,
@@ -24,6 +22,7 @@ use crate::{
 const UTXO_DUST_VALUE: u64 = 330;
 
 pub struct BuildPsbtParams<'a> {
+    pub sweep: bool,
     pub send_value_sat: u64,
     pub recipient: Address<NetworkChecked>,
     pub utxo_selection_method: UtxoSelectionStrategy,
@@ -47,22 +46,47 @@ pub struct BuildTxResult {
 
 const MIN_RELAY_FEE: u32 = 16;
 
-/// The PSBT has two outputs:
-/// - Output 0: change returned to the wallet's next unused **internal** address
-/// - Output 1: recipient payment
+/// A payment always has a recipient output and may also have internal change.
 pub fn build_psbt(p: &BuildPsbtParams) -> Result<BuildTxResult, String> {
-    let utxos = p.account.utxo_set.select(p.utxo_selection_method.clone());
+    let set = &p.account.utxo_set;
+    let utxos = match &p.utxo_selection_method {
+        UtxoSelectionStrategy::Manual(ids) => set.select_manual(ids)?,
+        UtxoSelectionStrategy::Auto if p.sweep => {
+            return Err("Select inputs explicitly for a sweep".into());
+        }
+        UtxoSelectionStrategy::Auto => {
+            // Include fees in the selection target. Raise the target if covering it
+            // requires additional inputs. Bound retries for fragmented wallets.
+            let mut count = 1;
+            let mut selected = vec![];
+            for _ in 0..8 {
+                let target = p
+                    .send_value_sat
+                    .checked_add(estimated_fee(count, 2, p.miner_fee_vbytes)?)
+                    .ok_or("Invalid amount")?;
+                selected = set.select_automatically(target);
+                if selected.len() <= count {
+                    break;
+                }
+                count = selected.len();
+            }
+            selected
+        }
+    };
     if utxos.is_empty() {
-        return Err("no utxos selected for transaction".to_string());
+        return Err("Select inputs covering the amount and miner fee".into());
     }
-    let input_count = utxos.len();
-    let total_input = utxos.iter().map(|u| u.output.value.to_sat()).sum();
-
+    let total_input = utxos
+        .iter()
+        .try_fold(0u64, |sum, u| sum.checked_add(u.output.value.to_sat()))
+        .ok_or("Invalid input total")?;
     let amounts = resolve_amounts(
         total_input,
-        input_count,
+        utxos.len(),
         p.send_value_sat,
         p.miner_fee_vbytes,
+        p.sweep,
+        p.recipient.script_pubkey().minimal_non_dust().to_sat(),
     )?;
     let output_count = if amounts.has_change { 2 } else { 1 };
 
@@ -175,45 +199,47 @@ struct ResolvedAmounts {
     fee: u32,
 }
 
-/// Resolve the recipient and change amounts after accounting for the miner fee.
-///
-/// When `requested_send_value` equals `total_input`, the transaction sweeps the
-/// selected UTXOs: the fee is subtracted from the send amount and no change
-/// output is produced. Otherwise the fee is added on top of the requested send
-/// value, and any leftover above the dust threshold becomes change.
+fn estimated_fee(inputs: usize, outputs: usize, rate: f64) -> Result<u64, String> {
+    let fee = (estimate_taproot_vbytes(inputs, outputs) as f64 * rate).ceil();
+    if !fee.is_finite() || fee <= 0.0 || fee > u32::MAX as f64 {
+        return Err("Invalid fee rate".into());
+    }
+    Ok((fee as u64).max(u64::from(MIN_RELAY_FEE)))
+}
+
 fn resolve_amounts(
     total_input: u64,
     input_count: usize,
     requested_send_value: u64,
     miner_fee_vbytes: f64,
+    sweep: bool,
+    recipient_dust: u64,
 ) -> Result<ResolvedAmounts, String> {
-    let is_sweep = requested_send_value == total_input;
-
-    let assumed_outputs = if is_sweep { 1 } else { 2 };
-    let estimated_vbytes = estimate_taproot_vbytes(input_count, assumed_outputs);
-    let required_fee: u32 = (estimated_vbytes as f64 * miner_fee_vbytes).ceil() as u32;
-    let fee = max(required_fee, MIN_RELAY_FEE);
-
-    let (send_value_sat, potential_change) = if is_sweep {
-        let send = total_input
-            .checked_sub(fee as u64)
-            .ok_or("insufficient funds to cover miner fee")?;
-        (send, 0)
+    let fee = estimated_fee(input_count, if sweep { 1 } else { 2 }, miner_fee_vbytes)?;
+    let available = total_input
+        .checked_sub(fee)
+        .ok_or("Insufficient funds for miner fee")?;
+    let send_value_sat = if sweep {
+        if requested_send_value != total_input {
+            return Err("Sweep input total changed".into());
+        }
+        available
     } else {
-        let total_required = requested_send_value
-            .checked_add(fee as u64)
-            .ok_or("overflow calculating required amount")?;
-        let change = total_input
-            .checked_sub(total_required)
-            .ok_or("insufficient funds to cover send amount and miner fee")?;
-        (requested_send_value, change)
+        requested_send_value
     };
-
-    let has_change = potential_change >= UTXO_DUST_VALUE;
-    let change_value_sat = if has_change { potential_change } else { 0 };
-
+    if send_value_sat < recipient_dust || send_value_sat == 0 {
+        return Err("Recipient output is below the dust threshold".into());
+    }
+    let remainder = available
+        .checked_sub(send_value_sat)
+        .ok_or("Insufficient funds for payment and fee. Select more inputs or explicitly sweep.")?;
+    let has_change = remainder >= UTXO_DUST_VALUE;
+    let change_value_sat = if has_change { remainder } else { 0 };
+    let actual_fee = total_input - send_value_sat - change_value_sat;
     Ok(ResolvedAmounts {
-        fee,
+        fee: actual_fee
+            .try_into()
+            .map_err(|_| "Miner fee exceeds supported range")?,
         send_value_sat,
         change_value_sat,
         has_change,
@@ -227,4 +253,36 @@ pub fn estimate_taproot_vbytes(input_count: usize, output_count: usize) -> u64 {
     let weight_units = 42 + (229 * input_count as u64) + (172 * output_count as u64);
     // vBytes is Weight / 4, rounded up to the nearest integer
     weight_units.div_ceil(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fixed_payment_never_becomes_an_implicit_sweep() {
+        assert!(resolve_amounts(10000, 1, 10000, 1., false, 330).is_err());
+        let swept = resolve_amounts(10000, 1, 10000, 1., true, 330).unwrap();
+        assert_eq!((swept.send_value_sat, swept.fee), (9889, 111));
+        assert!(resolve_amounts(10001, 1, 10000, 1., true, 330).is_err());
+        assert!(resolve_amounts(440, 1, 440, 1., true, 330).is_err());
+        assert!(resolve_amounts(10000, 1, 545, 1., false, 546).is_err());
+    }
+    #[test]
+    fn actual_fee_includes_omitted_change() {
+        for remainder in [0, 1, 100, 329, 330] {
+            let input = 10154 + remainder;
+            let a = resolve_amounts(input, 1, 10000, 1., false, 330).unwrap();
+            assert_eq!(a.send_value_sat, 10000);
+            assert_eq!(a.has_change, remainder >= 330);
+            assert_eq!(a.fee as u64, input - a.send_value_sat - a.change_value_sat);
+            assert_eq!(
+                a.fee as u64,
+                if remainder >= 330 {
+                    154
+                } else {
+                    154 + remainder
+                }
+            );
+        }
+    }
 }

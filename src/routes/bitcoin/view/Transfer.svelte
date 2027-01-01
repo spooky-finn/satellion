@@ -119,28 +119,36 @@
           </div>
         {/if}
       </div>
-      <div class="row">
-        <label class="input-unit"
-          ><span class="sr-only">Amount in satoshis</span>
-          <input
-            class="input"
-            placeholder="Amount"
-            type="number"
-            min="1"
-            step="1"
-            value={t.transfer_amount ?? ''}
-            disabled={t.busy}
-            oninput={(event) =>
+      {#if t.show_utxo_select_button}
+        <label class="row"
+          ><input type="checkbox" bind:checked={t.sweep} disabled={t.busy}>Send
+          all selected inputs minus miner fee</label
+        >
+      {/if}
+      {#if !t.sweep}
+        <div class="row">
+          <label class="input-unit"
+            ><span class="sr-only">Amount in satoshis</span>
+            <input
+              class="input"
+              placeholder="Amount"
+              type="number"
+              min="1"
+              step="1"
+              value={t.transfer_amount ?? ''}
+              disabled={t.busy}
+              oninput={(event) =>
               t.set_transfer_amount(
                 Number.isNaN(event.currentTarget.valueAsNumber)
                   ? undefined
                   : event.currentTarget.valueAsNumber,
               )}
-            required
-          ><span>SAT</span></label
-        >
-        <span>{t.estimated_transfer_value(btc.usd_price)}</span>
-      </div>
+              required
+            ><span>SAT</span></label
+          >
+          <span>{t.estimated_transfer_value(btc.usd_price)}</span>
+        </div>
+      {/if}
       <button
         class="btn preset-filled-primary-500"
         disabled={!t.valid ||

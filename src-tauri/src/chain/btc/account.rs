@@ -166,7 +166,7 @@ pub struct UtxoSet {
 #[derive(Clone, Type, Deserialize)]
 pub enum UtxoSelectionStrategy {
     Manual(Vec<OutPointRef>),
-    Auto(u32),
+    Auto,
 }
 
 impl UtxoSet {
@@ -185,38 +185,28 @@ impl UtxoSet {
             .sum()
     }
 
-    /// Selects a subset of UTXOs based on the provided strategy.
-    pub fn select(&self, method: UtxoSelectionStrategy) -> Vec<&Utxo> {
-        match method {
-            UtxoSelectionStrategy::Manual(out_point_dtos) => {
-                let outpoins = out_point_dtos
-                    .into_iter()
-                    .map(|e| e.try_into())
-                    .collect::<Result<_, String>>()
-                    .unwrap();
-                self.select_by_outpoints(outpoins)
-            }
-            UtxoSelectionStrategy::Auto(min_value) => self.select_automatically(min_value as u64),
-        }
+    pub fn select_manual(&self, selected: &[OutPointRef]) -> Result<Vec<&Utxo>, String> {
+        let mut seen = HashSet::new();
+        selected
+            .iter()
+            .map(|item| {
+                let id = OutPoint::try_from(item.clone())?;
+                if !seen.insert(id) {
+                    return Err("Duplicate input".into());
+                }
+                self.entries
+                    .get(&id)
+                    .ok_or_else(|| "Selected input is no longer available".into())
+            })
+            .collect()
     }
 
-    /// Automated coin selection: Branch and Bound for an exact match (no change
-    /// output), falling back to largest-first when no exact solution exists.
-    fn select_automatically(&self, min_value: u64) -> Vec<&Utxo> {
+    pub fn select_automatically(&self, min_value: u64) -> Vec<&Utxo> {
         let utxos: Vec<&Utxo> = self.entries.values().collect();
         let values: Vec<u64> = utxos.iter().map(|u| u.output.value.to_sat()).collect();
         coin_selection::select(&values, min_value)
             .into_iter()
             .map(|i| utxos[i])
-            .collect()
-    }
-
-    /// Retrieves specific UTXOs by their outpoints, ignoring any that aren't in
-    /// this set.
-    fn select_by_outpoints(&self, selected_outpoints: Vec<OutPoint>) -> Vec<&Utxo> {
-        selected_outpoints
-            .iter()
-            .filter_map(|outpoint| self.entries.get(outpoint))
             .collect()
     }
 }
