@@ -346,18 +346,59 @@ pub async fn rename_wallet(
 
 #[specta]
 #[tauri::command]
-#[tracing::instrument(name = "forget_wallet", skip_all, err)]
 pub async fn forget_wallet(
-    wallet_name: String,
-    wallet_keeper: tauri::State<'_, WalletKeeper>,
+    password: String,
+    app: tauri::AppHandle,
     sk: tauri::State<'_, SK>,
 ) -> Result<(), String> {
-    sk.lock().await.terminate();
-    wallet_keeper
-        .repository
-        .delete(&wallet_name)
-        .map_err(|e| e.to_string())?;
-    biometric::forget(&wallet_name);
+    let password = zeroize::Zeroizing::new(password);
+    let (access, name, vault_id, identity) = {
+        let mut keeper = sk.lock().await;
+        let session = keeper.unexpired_session()?;
+        let wallet = &session.wallet;
+        wallet.keeper.repository.authenticate(wallet, &password)?;
+        (
+            session.access().clone(),
+            wallet.name.clone(),
+            wallet.vault_id,
+            wallet.recovery_identity()?,
+        )
+    };
+    drop(password);
+    let detail = format!(
+        "Remove the active wallet from this device?\nWallet: {}\nVault ID: {}\nConfirm your independent backup restores account 0 on both chains.\nBTC: {}\nETH: {}",
+        name.escape_default(),
+        alloy::hex::encode(vault_id),
+        identity.bitcoin,
+        identity.ethereum
+    );
+    if !crate::native_approval::confirm(
+        &app,
+        "Forget wallet",
+        &detail,
+        "Backup checked, remove",
+        || {
+            if access.is_cancelled() {
+                Err("The wallet locked".into())
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .await?
+    {
+        return Err("Removal cancelled".into());
+    }
+    let mut keeper = sk.lock().await;
+    keeper.with_current_session(&access, |session| {
+        let wallet = &session.wallet;
+        if wallet.name != name || wallet.vault_id != vault_id {
+            return Err("The active vault changed".into());
+        }
+        wallet.keeper.repository.delete(wallet)
+    })?;
+    keeper.terminate();
+    biometric::forget(&name);
     Ok(())
 }
 

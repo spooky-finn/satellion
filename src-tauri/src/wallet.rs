@@ -31,6 +31,8 @@ impl WalletSecret {
 }
 
 pub struct Wallet {
+    pub(crate) vault_id: [u8; 16],
+    pub(crate) revision: std::sync::Mutex<Option<alloy::primitives::B256>>,
     pub name: String,
     pub last_used_chain: BlockChain,
     pub birth_date: Option<u64>,
@@ -67,6 +69,8 @@ impl Wallet {
         mnemonic::validate(&mnemonic)?;
         let secret = WalletSecret::new(mnemonic, passphrase, recovery_passphrase);
         Ok(Wallet {
+            vault_id: rand::random(),
+            revision: Default::default(),
             name,
             last_used_chain: BlockChain::Bitcoin,
             birth_date,

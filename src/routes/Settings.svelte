@@ -40,13 +40,14 @@
     }
   }
 
-  async function forget() {
+  async function forget(password: string) {
     if (!wallet.name || saving) return
 
     saving = true
 
     try {
-      await wallet.forget(wallet.name)
+      forgetting = false
+      await wallet.forget(password)
       wallet.reset()
       root_store.unlock.reset()
       router.navigate(route.unlock_wallet, true)
