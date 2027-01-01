@@ -16,7 +16,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 /// Size of the nonce for AES-256-GCM in bytes
 pub const NONCE_SIZE: usize = 12;
@@ -63,17 +63,15 @@ pub struct Envelope {
 }
 
 pub fn encrypt(plaintext: &[u8], passphrase: &[u8], version: u16) -> Result<Envelope, String> {
-    let mut dek = rand::random::<[u8; KEY_SIZE]>();
+    let dek = Zeroizing::new(rand::random::<[u8; KEY_SIZE]>());
     let dek_nonce = rand::random::<[u8; NONCE_SIZE]>();
     let kek_nonce = rand::random::<[u8; NONCE_SIZE]>();
     let kdf_salt = rand::random::<[u8; SALT_SIZE]>();
 
-    let mut kek = derive_kek_from_passphrase(passphrase, &kdf_salt)?;
+    let kek = derive_kek_from_passphrase(passphrase, &kdf_salt)?;
 
     let data_ciphertext = aes_encrypt(&dek, &dek_nonce, plaintext)?;
-    let wrapped_dek = aes_encrypt(&kek, &kek_nonce, &dek)?;
-    dek.zeroize();
-    kek.zeroize();
+    let wrapped_dek = aes_encrypt(&kek, &kek_nonce, &dek[..])?;
 
     // Format: [dek_nonce][data_ciphertext]
     let mut ciphertext = dek_nonce.to_vec();
@@ -91,7 +89,7 @@ pub fn encrypt(plaintext: &[u8], passphrase: &[u8], version: u16) -> Result<Enve
 }
 
 pub fn decrypt(encrypted: &Envelope, passphrase: &[u8]) -> Result<Vec<u8>, String> {
-    let mut kek = derive_kek_from_passphrase(passphrase, &encrypted.kdf_salt)?;
+    let kek = derive_kek_from_passphrase(passphrase, &encrypted.kdf_salt)?;
     if encrypted.wrapped_key.len() < NONCE_SIZE {
         return Err("Invalid wrapped_key format".to_string());
     }
@@ -100,15 +98,13 @@ pub fn decrypt(encrypted: &Envelope, passphrase: &[u8]) -> Result<Vec<u8>, Strin
         .try_into()
         .map_err(|_| "Invalid KEK nonce")?;
 
-    let mut dek_bytes =
-        aes_decrypt(&kek, &kek_nonce, wrapped_dek).map_err(|_| "Invalid passphrase")?;
-    kek.zeroize();
-
-    let mut dek: [u8; KEY_SIZE] = dek_bytes
+    let dek_bytes = Zeroizing::new(
+        aes_decrypt(&kek, &kek_nonce, wrapped_dek).map_err(|_| "Invalid passphrase")?,
+    );
+    let dek: &[u8; KEY_SIZE] = dek_bytes
         .as_slice()
         .try_into()
         .map_err(|_| "Invalid DEK size")?;
-    dek_bytes.zeroize();
 
     if encrypted.ciphertext.len() < NONCE_SIZE {
         return Err("Invalid ciphertext format".to_string());
@@ -117,13 +113,14 @@ pub fn decrypt(encrypted: &Envelope, passphrase: &[u8]) -> Result<Vec<u8>, Strin
     let dek_nonce: [u8; NONCE_SIZE] = dek_nonce_slice
         .try_into()
         .map_err(|_| "Invalid DEK nonce")?;
-    let plaintext = aes_decrypt(&dek, &dek_nonce, data_ciphertext)?;
-    dek.zeroize();
-    Ok(plaintext)
+    aes_decrypt(dek, &dek_nonce, data_ciphertext)
 }
 
-fn derive_kek_from_passphrase(passphrase: &[u8], salt: &[u8]) -> Result<[u8; KEY_SIZE], String> {
-    let mut kek = [0u8; KEY_SIZE];
+fn derive_kek_from_passphrase(
+    passphrase: &[u8],
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; KEY_SIZE]>, String> {
+    let mut kek = Zeroizing::new([0u8; KEY_SIZE]);
     let argon_sec = ArgonSec::default();
     let params = argon2::Params::new(
         argon_sec.memory_cost,
@@ -135,7 +132,7 @@ fn derive_kek_from_passphrase(passphrase: &[u8], salt: &[u8]) -> Result<[u8; KEY
     let argon2_instance =
         argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     argon2_instance
-        .hash_password_into(passphrase, salt, &mut kek)
+        .hash_password_into(passphrase, salt, &mut kek[..])
         .map_err(|e| format!("KDF failed: {:?}", e))?;
     Ok(kek)
 }

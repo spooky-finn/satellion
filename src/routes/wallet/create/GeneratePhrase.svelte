@@ -7,21 +7,16 @@
   const m = $derived(flow.mnemonic)
 </script>
 
-<h1>Random secret private key</h1>
-<button
-  class="soft-card mnemonic-phrase"
-  title="Copy recovery phrase"
-  aria-label="Copy recovery phrase"
-  onclick={() => flow.copyMnemonic()}
->
-  {m.mnemonic.join(' ')}
-</button>
-{#if flow.copied}
-  <p class="copied-text" role="status">Copied</p>
-{/if}
+<h1>Back up your recovery phrase</h1>
+<p>
+  Write these words in order and store them offline. Keep them out of
+  screenshots and the clipboard.
+</p>
+<p class="soft-card mnemonic-phrase">{m.mnemonic.join(' ')}</p>
 <div class="row">
   {@render home()}
   <button
+    type="button"
     class="btn btn-plain btn-neutral"
     disabled={flow.busy}
     onclick={() => flow.generate()}
@@ -29,6 +24,7 @@
     Regenerate
   </button>
   <button
+    type="button"
     class="btn preset-tonal-primary"
     disabled={flow.busy}
     onclick={() => {
@@ -46,11 +42,7 @@
     font-size: 18px;
     line-height: 27px;
     text-align: left;
-    cursor: copy;
-  }
-
-  .copied-text {
-    color: light-dark(#1f7a40, #77c69a);
-    font-size: 12px;
+    user-select: none;
+    -webkit-user-select: none;
   }
 </style>

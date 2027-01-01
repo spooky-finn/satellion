@@ -13,7 +13,6 @@ export class CreateFlow {
   capsLock = $state(false)
   keyboardLang = $state('')
   selectedWord = $state(0)
-  copied = $state(false)
 
   constructor(
     private readonly wordlist: () => string[],
@@ -30,7 +29,6 @@ export class CreateFlow {
   async generate() {
     this.busy = true
     this.error = ''
-    this.copied = false
 
     try {
       await this.mnemonic.generate()
@@ -52,15 +50,6 @@ export class CreateFlow {
       event.preventDefault()
       this.wordCount = words.length
       this.words = words
-    }
-  }
-
-  async copyMnemonic() {
-    try {
-      await navigator.clipboard.writeText(this.mnemonic.mnemonic.join(' '))
-      this.copied = true
-    } catch (error) {
-      this.error = String(error)
     }
   }
 

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use shush_rs::SecretBox;
+use shush_rs::{ExposeSecret, SecretBox};
 use walletconnect_core::SavedConnections;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -66,8 +66,8 @@ impl Wallet {
         recovery_passphrase: String,
         birth_date: Option<u64>,
     ) -> Result<Self, String> {
-        mnemonic::validate(&mnemonic)?;
         let secret = WalletSecret::new(mnemonic, passphrase, recovery_passphrase);
+        mnemonic::validate(&secret.expose_secret().mnemonic)?;
         Ok(Wallet {
             vault_id: rand::random(),
             revision: Default::default(),
