@@ -92,6 +92,10 @@ impl SavedConnections {
         retain_storage(&mut self.storage, &topics);
     }
 
+    pub fn topics(&self) -> impl Iterator<Item = &str> {
+        self.grants.iter().map(|grant| grant.topic.as_str())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.grants.is_empty()
     }

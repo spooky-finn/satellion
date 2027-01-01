@@ -206,6 +206,21 @@ export class WalletConnectVM {
     if (this.client) await this.requests.decide(this.client, approved)
   }
 
+  async disconnect_all() {
+    if (this.busy || this.restoring || this.busy_approving) return
+    const { signal } = this.relay
+    try {
+      const removed = await commands
+        .walletconnectDisconnectAll()
+        .then(unwrap_result)
+      if (removed && !signal.aborted) await this.reset(false)
+    } catch {
+      if (!signal.aborted)
+        this.error =
+          'Could not confirm removal across all accounts. Retry Disconnect all before reconnecting.'
+    }
+  }
+
   async disconnect(topic: string) {
     const client = this.client
     if (!client) return
@@ -214,7 +229,8 @@ export class WalletConnectVM {
       await client.disconnect(topic)
     } catch {
       if (client === this.client)
-        this.error = 'Could not finish disconnecting the dApp.'
+        this.error =
+          'Could not confirm removal. Retry Disconnect before reconnecting.'
     }
   }
 

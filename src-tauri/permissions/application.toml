@@ -49,6 +49,7 @@ commands.allow = [
   "walletconnect_settings",
   "walletconnect_authorize",
   "walletconnect_disconnect",
+  "walletconnect_disconnect_all",
   "walletconnect_prepare",
   "walletconnect_reject",
   "walletconnect_approve",

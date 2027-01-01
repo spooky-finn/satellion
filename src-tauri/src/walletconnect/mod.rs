@@ -12,6 +12,7 @@ use crate::{
 pub(crate) mod commands;
 mod persistence;
 mod relay_host;
+mod revocations;
 mod settings;
 
 #[cfg(test)]

@@ -19,12 +19,13 @@ pub(crate) use access::RelayAccess;
 use bridge::RelayBridge;
 use window::RelayWindow;
 
-use super::WalletConnectConfig;
+use super::{WalletConnectConfig, persistence};
 use crate::{config::Config, session::SK};
+use std::sync::Arc;
 
 struct Host {
     window: RelayWindow,
-    access: RelayAccess,
+    access: Arc<RelayAccess>,
     // Retirement drops both channels and unclaimed keys before attempting teardown.
     bridge: Option<RelayBridge>,
 }
@@ -33,7 +34,7 @@ impl Host {
     fn active<'a>(
         current: &'a mut Option<Self>,
         label: Option<&str>,
-    ) -> Result<(&'a RelayAccess, &'a mut RelayBridge), String> {
+    ) -> Result<(&'a Arc<RelayAccess>, &'a mut RelayBridge), String> {
         let host = current
             .as_mut()
             .filter(|host| label.is_none_or(|label| host.window.label() == label))
@@ -60,7 +61,7 @@ impl RelayHost {
         let mut current = self.0.lock().await;
         let (access, bridge) = Host::active(&mut current, None)?;
         let (origin, storage) = bridge.take_checkpoint(topic)?;
-        Ok((access.clone(), origin, storage))
+        Ok((access.as_ref().clone(), origin, storage))
     }
 
     pub(super) async fn take_request(&self, request: &WalletConnectRequest) -> Result<(), String> {
@@ -106,7 +107,7 @@ pub async fn walletconnect_host_open(
     let access = RelayAccess::capture(&config, &sk).await?;
     *current = Some(Host {
         window: RelayWindow::open(&app, &context)?,
-        access,
+        access: Arc::new(access),
         bridge: Some(RelayBridge::new(events)),
     });
     Ok(())
@@ -136,6 +137,7 @@ pub async fn walletconnect_host_message(
 
 #[tauri::command]
 pub async fn walletconnect_host_send(
+    db: State<'_, crate::db::Pool>,
     app: AppHandle,
     hosts: State<'_, RelayHost>,
     config: State<'_, Mutex<Config>>,
@@ -144,6 +146,58 @@ pub async fn walletconnect_host_send(
     command: RelayCommand,
 ) -> Result<(), String> {
     let label = window::label(&context);
+    let restore = if let RelayCommand::Init { project, .. } = &command {
+        let (access, grants) = {
+            let config = config.lock().await;
+            if project != WalletConnectConfig::enabled(&config)?.project_id() {
+                return Err("WalletConnect project changed".into());
+            }
+            let mut current = hosts.0.lock().await;
+            let (access, _) = Host::active(&mut current, Some(&label))?;
+            let grants = access
+                .with_session(&config, &sk, |session, _| {
+                    persistence::active_grants(&config, &session.wallet, &db)
+                })
+                .await?;
+            (access.clone(), grants)
+        };
+        if !grants.is_empty() {
+            let mut details = String::from(
+                "Only restore connections you still use. Decline if you previously disconnected any listed dApp. Each signature still requires approval.",
+            );
+            for grant in &grants {
+                let permissions = grant.permissions(&crate::eth::walletconnect::POLICY)?;
+                details.push_str(&format!(
+                    "\n\nSaved origin: {}\nEthereum account: {}\nMethods: {}\nEvents: {}\nExpiry (Unix seconds): {}",
+                    grant.verified_origin()?,
+                    grant.address,
+                    permissions.methods.join(", "),
+                    permissions.events.join(", "),
+                    grant.expires_at
+                ));
+            }
+            if !crate::native_approval::confirm(
+                &app,
+                "Restore WalletConnect sessions?",
+                &details,
+                "Restore",
+                || {
+                    if access.revoked() {
+                        Err("WalletConnect host was revoked".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await?
+            {
+                return Err("Restoration declined".into());
+            }
+        }
+        Some((access, grants))
+    } else {
+        None
+    };
     let consent = if let RelayCommand::Approve { id, args } = &command {
         let (access, approval) = {
             let config = config.lock().await;
@@ -185,6 +239,29 @@ pub async fn walletconnect_host_send(
     let (access, bridge) = Host::active(&mut current, Some(&label))?;
     bridge
         .send(command, consent, async |command, channel| {
+            if let RelayCommand::Init { id, project, .. } = command {
+                let (original, grants) = restore.ok_or("Missing WalletConnect consent")?;
+                if !Arc::ptr_eq(access, &original)
+                    || project != WalletConnectConfig::enabled(&config)?.project_id()
+                {
+                    return Err("WalletConnect host changed during confirmation".into());
+                }
+                return access
+                    .with_session(&config, &sk, |session, scope| {
+                        let (topics, storage) = persistence::restore(session, scope, &db, &grants)?;
+                        if let Err(error) = channel.send(RelayCommand::Init {
+                            id,
+                            project,
+                            storage,
+                            topics,
+                        }) {
+                            session.walletconnect = super::new_state();
+                            return Err(error.to_string());
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
             access
                 .dispatch(command, &config, &sk, |cmd| {
                     channel.send(cmd).map_err(|e| e.to_string())

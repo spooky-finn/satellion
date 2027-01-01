@@ -3,7 +3,9 @@ use tauri::{AppHandle, State};
 use tokio::sync::Mutex;
 use walletconnect_core::{SavedConnections, WalletConnectGrant, WalletConnectRequest};
 
-use super::{RelayHost, WalletConnectConfig, now, persistence, settings::WalletConnectSettings};
+use super::{
+    RelayHost, WalletConnectConfig, now, persistence, revocations, settings::WalletConnectSettings,
+};
 use crate::{
     config::Config,
     db::Pool,
@@ -19,6 +21,7 @@ use crate::{
 #[specta::specta]
 #[tauri::command]
 pub async fn walletconnect_settings(
+    db: State<'_, Pool>,
     config: State<'_, Mutex<Config>>,
     sk: State<'_, SK>,
 ) -> Result<WalletConnectSettings, String> {
@@ -27,7 +30,7 @@ pub async fn walletconnect_settings(
     if WalletConnectConfig::enabled(&config).is_ok() {
         let mut sk = sk.lock().await;
         let session = sk.unexpired_session()?;
-        settings.saved = persistence::active_grants(&config, &session.wallet);
+        settings.saved = persistence::active_grants(&config, &session.wallet, &db)?;
     }
     Ok(settings)
 }
@@ -35,6 +38,7 @@ pub async fn walletconnect_settings(
 #[specta::specta]
 #[tauri::command]
 pub async fn walletconnect_authorize(
+    db: State<'_, Pool>,
     grant: WalletConnectGrant,
     config: State<'_, Mutex<Config>>,
     sk: State<'_, SK>,
@@ -55,10 +59,13 @@ pub async fn walletconnect_authorize(
                 .live_grant(&storage, grant, now())
                 .ok_or("WalletConnect session expired or permissions changed")?;
             let address = active_address(session)?;
+            if revocations::revoked(&db, &topic)? {
+                return Err("This WalletConnect session was revoked".into());
+            }
+            let mut grants = persistence::active_grants(&config, &session.wallet, &db)?;
             session
                 .walletconnect
                 .authorize(grant.clone(), address, now())?;
-            let mut grants = persistence::active_grants(&config, &session.wallet);
             grants.push(grant);
             let saved = SavedConnections::new(grants, storage);
             if let Err(error) = persistence::save(&mut session.wallet, scope.to_owned(), saved) {
@@ -73,6 +80,7 @@ pub async fn walletconnect_authorize(
 #[specta::specta]
 #[tauri::command]
 pub async fn walletconnect_disconnect(
+    db: State<'_, Pool>,
     topic: String,
     config: State<'_, Mutex<Config>>,
     sk: State<'_, SK>,
@@ -86,9 +94,56 @@ pub async fn walletconnect_disconnect(
     if let Some(mut saved) = session.wallet.walletconnect.get(&scope).cloned()
         && saved.disconnect(&topic)
     {
+        let recorded = revocations::record(&db, [topic.as_str()]);
+        // Attempt both durable writes even if one store is temporarily unavailable.
         persistence::save(&mut session.wallet, scope, saved)?;
+        recorded?;
     }
     Ok(())
+}
+
+#[specta::specta]
+#[tauri::command]
+pub async fn walletconnect_disconnect_all(
+    app: AppHandle,
+    db: State<'_, Pool>,
+    config: State<'_, Mutex<Config>>,
+    sk: State<'_, SK>,
+    hosts: State<'_, RelayHost>,
+) -> Result<bool, String> {
+    let access = {
+        let config = config.lock().await;
+        super::relay_host::RelayAccess::capture(&config, &sk).await?
+    };
+    if !crate::native_approval::confirm(
+        &app,
+        "Disconnect all WalletConnect sessions?",
+        "Remove all saved dApp sessions across every account and RPC configuration in this wallet. On-chain token allowances will remain active.",
+        "Disconnect all",
+        || Ok(()),
+    )
+    .await?
+    {
+        return Ok(false);
+    }
+    let config = config.lock().await;
+    access.with_session(&config, &sk, |_, _| Ok(())).await?;
+    let retired = hosts.retire(None, &sk).await;
+    access
+        .with_session(&config, &sk, |session, _| {
+            session.walletconnect = super::new_state();
+            let previous = std::mem::take(&mut session.wallet.walletconnect);
+            let recorded =
+                revocations::record(&db, previous.values().flat_map(SavedConnections::topics));
+            if let Err(error) = session.wallet.persist() {
+                session.wallet.walletconnect = previous;
+                return Err(error);
+            }
+            recorded?;
+            retired?;
+            Ok(true)
+        })
+        .await
 }
 
 #[specta::specta]
