@@ -92,6 +92,15 @@ impl PreparedTransaction {
                 };
                 transaction_review::ensure_plain_recipient(&provider, recipient).await?;
             }
+            TransactionPolicy::Allowance {
+                token,
+                spender,
+                current,
+            } if transaction_review::read_allowance(&provider, token, address, spender).await?
+                != current =>
+            {
+                return Err("The allowance changed. Review a fresh request.".into());
+            }
             TransactionPolicy::Usdt0Bridge => usdt0::recheck_send(&provider, &self.tx).await?,
             _ => {}
         }

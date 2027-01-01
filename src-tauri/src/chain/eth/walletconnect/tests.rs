@@ -27,7 +27,7 @@ use crate::{
 };
 use walletconnect_core::{WalletConnectGrant, WalletConnectRequest, relay::RelayCommand};
 
-const TOKEN: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+const TOKEN: Address = address!("dac17f958d2ee523a2206206994597c13d831ec7");
 pub(crate) const SPENDER: Address = address!("2000000000000000000000000000000000000000");
 
 pub(super) fn open_recovery_db(path: &str) -> crate::db::Pool {
@@ -304,18 +304,24 @@ async fn allowance_is_single_use_and_invalidates_an_ordinary_transfer_nonce() {
         .create_transfer(transfer_payload.clone())
         .await
         .unwrap();
-    // Persist the approve() amount from calldata to storage slot 0.
+    // Test token dispatches by selector. allowance reads slot zero,
+    // approve writes the second argument to the same slot.
     provider
         .anvil_set_code(
             TOKEN,
-            Bytes::from_static(&[0x60, 0x24, 0x35, 0x60, 0x00, 0x55, 0x00]),
+            Bytes::from_static(&[
+                0x60, 0, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0xdd, 0x62, 0xed, 0x3e, 0x14, 0x60, 0x16,
+                0x57, 0x60, 0x24, 0x35, 0x60, 0x00, 0x55, 0x00, 0x5b, 0x60, 0, 0x54, 0x60, 0, 0x52,
+                0x60, 32, 0x60, 0, 0xf3,
+            ]),
         )
         .await
         .unwrap();
     let allowance = U256::from(250);
+    let adapter = super::usdt0::ETHEREUM_ADAPTER;
     let mut calldata = vec![0x09, 0x5e, 0xa7, 0xb3];
     calldata.extend([0; 12]);
-    calldata.extend(SPENDER.as_slice());
+    calldata.extend(adapter.as_slice());
     calldata.extend(allowance.to_be_bytes::<32>());
 
     let mut request = wallet.request(
@@ -334,13 +340,13 @@ async fn allowance_is_single_use_and_invalidates_an_ordinary_transfer_nonce() {
     );
     request.verified_origin = Some("https://swap.example".into());
     let review = wallet.prepare(&request).await.unwrap();
-    assert_eq!(review.spender, Some(SPENDER.to_string()));
+    assert_eq!(review.spender, Some(adapter.to_checksum(None)));
     assert!(
         review
             .allowance
             .as_deref()
             .unwrap()
-            .starts_with("0.000250 USDC")
+            .starts_with("0.000250 USDT")
     );
     assert!(review.fee_eth.is_some());
 
@@ -365,9 +371,12 @@ async fn allowance_is_single_use_and_invalidates_an_ordinary_transfer_nonce() {
                 lines
                     .next()
                     .unwrap()
-                    .starts_with("Allowance: 0.000250 USDC")
+                    .starts_with("Allowance: 0.000250 USDT")
             );
-            assert_eq!(lines.next().unwrap(), format!("Spender: {SPENDER}"));
+            assert_eq!(
+                lines.next().unwrap(),
+                format!("Spender: {}", adapter.to_checksum(None))
+            );
             assert!(description.contains(
             "Requesting dApp: https://swap.example (wallet UI reports WalletConnect Verify match)"
         ));
@@ -395,6 +404,13 @@ async fn allowance_is_single_use_and_invalidates_an_ordinary_transfer_nonce() {
     assert_eq!(
         provider.get_storage_at(TOKEN, U256::ZERO).await.unwrap(),
         allowance
+    );
+    request.id = "8".into();
+    assert!(
+        wallet
+            .prepare(&request)
+            .await
+            .is_err_and(|e| e.contains("Revoke the existing"))
     );
     assert_eq!(provider.get_transaction_count(address).await.unwrap(), 1);
 
