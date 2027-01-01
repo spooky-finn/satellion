@@ -56,7 +56,7 @@ pub struct TransferEstimation {
     pub estimated_gas: String,
     pub max_fee_per_gas: String,
     pub fee_ceiling: String,
-    pub fee_in_usd: f64,
+    pub fee_in_usd: Option<f64>,
 }
 
 #[derive(Type, Serialize)]

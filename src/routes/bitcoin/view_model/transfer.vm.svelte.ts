@@ -61,7 +61,7 @@ export class TransferVM {
   }
 
   estimated_transfer_value(price: number) {
-    return this.transfer_amount
+    return this.transfer_amount && price > 0
       ? `~ $${((price * this.transfer_amount) / 1e8).toFixed(2)}`
       : ''
   }
