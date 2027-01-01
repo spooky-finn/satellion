@@ -46,6 +46,7 @@ export class BiometricVM {
         wallets.map(async name => {
           const r = await commands.isBiometricUnlockEnabled(name)
 
+          if (r.status === 'error') notifier.err(r.error)
           next[name] = r.status === 'ok' && r.data
         }),
       )
@@ -63,6 +64,8 @@ export class BiometricVM {
 
     if (r.status === 'ok') {
       this.enabled[wallet] = r.data
+    } else {
+      notifier.err(r.error)
     }
   }
 

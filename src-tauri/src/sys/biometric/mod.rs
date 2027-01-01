@@ -1,9 +1,7 @@
 //! Optional biometric unlock for wallets.
 //!
-//! Callers operate strictly on domain-level operations (`enable`, `disable`,
-//! `prompt_unlock`, `migrate`, `forget`, `is_supported`, `is_enabled`). The
-//! choice of OS backend (macOS Keychain + LocalAuthentication today) and
-//! every FFI detail lives behind this module.
+//! The OS must enforce user presence when releasing a credential.
+//! No generic credential fallback is allowed.
 //!
 //! Passphrases never cross the module boundary as a plain `String` — they
 //! travel as [`Passphrase`] (a `SecretBox<String>` from `shush-rs`) so the
@@ -40,9 +38,7 @@ pub fn is_supported() -> bool {
 
 /// True when the user has enrolled `wallet_name` for biometric unlock.
 pub fn is_enabled(wallet_name: &str) -> Result<bool, BiometricError> {
-    if !is_supported() {
-        return Ok(false);
-    }
+    // Enrollment can survive removal of biometric hardware.
     storage::has(wallet_name)
 }
 
@@ -60,44 +56,20 @@ pub fn disable(wallet_name: &str) -> Result<(), BiometricError> {
     storage::delete(wallet_name)
 }
 
-/// Best-effort cleanup used when a wallet is deleted from disk. Errors are
-/// swallowed because the wallet is already gone.
-pub fn forget(wallet_name: &str) {
-    let _ = storage::delete(wallet_name);
-}
-
-/// Move the stored passphrase from `from` to `to` after a wallet rename.
-/// No-op if the wallet wasn't enrolled. The caller provides the passphrase
-/// (already in memory thanks to the active session), so no extra biometric
-/// prompt is needed.
-pub fn migrate(from: &str, to: &str, passphrase: &Passphrase) -> Result<(), BiometricError> {
-    if from == to {
-        return Ok(());
-    }
-    if !matches!(storage::has(from), Ok(true)) {
-        return Ok(());
-    }
-    storage::store(to, passphrase.expose_secret().as_bytes())?;
-    let _ = storage::delete(from);
-    Ok(())
-}
-
-/// Run the biometric prompt and, on success, recover the stored passphrase
-/// for `wallet_name`. The prompt + read pair is intentionally fused so
-/// callers can never grab the secret without first proving user presence.
+/// The Keychain read itself must perform authentication.
 pub async fn prompt_unlock(wallet_name: &str) -> Result<Passphrase, BiometricError> {
     if !is_supported() {
         return Err(BiometricError::NotSupported);
     }
     let wallet = wallet_name.to_string();
     tokio::task::spawn_blocking(move || -> Result<Passphrase, BiometricError> {
-        auth::prompt(&format!("unlock wallet {}", wallet))?;
-        let mut bytes = storage::read(&wallet)?;
-        let result = String::from_utf8(bytes.clone())
+        let bytes = storage::read(&wallet)?;
+        String::from_utf8(bytes)
             .map(|s| SecretBox::new(Box::new(s)))
-            .map_err(|_| BiometricError::CorruptedSecret);
-        zeroize::Zeroize::zeroize(&mut bytes);
-        result
+            .map_err(|e| {
+                zeroize::Zeroize::zeroize(&mut e.into_bytes());
+                BiometricError::CorruptedSecret
+            })
     })
     .await
     .map_err(|e| BiometricError::Backend(e.to_string()))?
