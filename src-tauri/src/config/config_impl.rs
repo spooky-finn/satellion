@@ -34,7 +34,7 @@ impl Default for TorConfig {
 #[schemars(title = "Security")]
 pub struct ConfigSecurity {
     /// Derive private keys without including the wallet passphrase
-    #[schemars(title = "Omit Passphrase from Private Key")]
+    #[schemars(skip)]
     pub omit_passphrase_on_private_key: bool,
 
     /// Lock the wallet after this many minutes of inactivity

@@ -25,6 +25,21 @@
       }}
     >
   </label>
+  {#if unlock.legacy}
+    <label class="field">
+      <span>Account 0 ETH or main BTC Taproot address</span>
+      <input
+        type="text"
+        class="input"
+        required
+        autocomplete="off"
+        bind:value={unlock.known_address}
+      >
+    </label>
+    <button type="submit" class="btn preset-filled-primary-500">
+      Check address and unlock
+    </button>
+  {/if}
   <button
     type="submit"
     class="sr-only"

@@ -202,15 +202,17 @@ pub async fn price_feed(price_feed: tauri::State<'_, PriceFeed>) -> Result<Price
 async fn do_unlock(
     wallet_name: &str,
     passphrase: &str,
+    known_address: &str,
     wallet_keeper: &WalletKeeper,
     sk: &SK,
     config: &Mutex<Config>,
     generation: u64,
 ) -> Result<UnlockDto, String> {
     let cfg = config.lock().await.clone();
-    let mut wallet = wallet_keeper
-        .repository
-        .load(cfg.clone(), wallet_name, passphrase)?;
+    let mut wallet =
+        wallet_keeper
+            .repository
+            .load(cfg.clone(), wallet_name, passphrase, known_address)?;
 
     let last_used_chain = wallet.last_used_chain;
     let (ethereum, bitcoin) = (wallet.eth.unlock()?, wallet.btc.unlock()?);
@@ -231,6 +233,7 @@ async fn do_unlock(
 pub async fn unlock_wallet(
     wallet_name: String,
     mut passphrase: String,
+    known_address: String,
     wallet_keeper: tauri::State<'_, WalletKeeper>,
     sk: tauri::State<'_, SK>,
     config: tauri::State<'_, Mutex<Config>>,
@@ -239,6 +242,7 @@ pub async fn unlock_wallet(
     let result = do_unlock(
         &wallet_name,
         &passphrase,
+        &known_address,
         wallet_keeper.inner(),
         sk.inner(),
         config.inner(),
@@ -278,6 +282,7 @@ pub async fn unlock_wallet_with_biometric(
     do_unlock(
         &wallet_name,
         passphrase.expose_secret().as_str(),
+        "",
         wallet_keeper.inner(),
         sk.inner(),
         config.inner(),

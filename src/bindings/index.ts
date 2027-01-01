@@ -37,9 +37,9 @@ async getWallets() : Promise<Result<string[], string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async unlockWallet(walletName: string, passphrase: string) : Promise<Result<UnlockDto, string>> {
+async unlockWallet(walletName: string, passphrase: string, knownAddress: string) : Promise<Result<UnlockDto, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("unlock_wallet", { walletName, passphrase }) };
+    return { status: "ok", data: await TAURI_INVOKE("unlock_wallet", { walletName, passphrase, knownAddress }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

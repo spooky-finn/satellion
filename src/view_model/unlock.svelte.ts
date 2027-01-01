@@ -14,11 +14,15 @@ export class Unlock {
 
   target_wallet = $state<string | null>(null)
 
-  set_target_wallet(w: string) {
+  set_target_wallet(w: string | null) {
+    this.legacy = false
+    this.known_address = ''
     this.target_wallet = w
     this.passphrase = ''
   }
 
+  legacy = $state(false)
+  known_address = $state('')
   passphrase = $state<string>('')
 
   set_passphrase(p: string) {
@@ -35,7 +39,7 @@ export class Unlock {
     this.revision++
     this.loader.reset()
     this.is_unlocked = false
-    this.target_wallet = null
+    this.set_target_wallet(null)
     this.passphrase = ''
     this.available_wallets = []
   }
@@ -68,10 +72,17 @@ export class Unlock {
     this.loader.start()
 
     try {
-      const result = await commands.unlockWallet(target, this.passphrase)
+      const result = await commands.unlockWallet(
+        target,
+        this.passphrase,
+        this.known_address,
+      )
 
       if (revision !== this.revision) throw new Error('Unlock cancelled')
-      if (result.status === 'error') throw new Error(result.error)
+      if (result.status === 'error') {
+        if (result.error.startsWith('Legacy wallet')) this.legacy = true
+        throw new Error(result.error)
+      }
 
       wallet_store.init(target, result.data)
       this.is_unlocked = true

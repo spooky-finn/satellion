@@ -18,8 +18,8 @@
 
 <Modal {open} title="Forget wallet?" {busy} {onclose}>
   <p>
-    Remove {name} from this device? You need your recovery phrase and passphrase
-    to restore access.
+    Remove {name} from this device? Check that your recovery words and any
+    original BIP39 passphrase restore both BTC and ETH addresses.
   </p>
   <div class="row">
     <button class="btn preset-tonal-surface" disabled={busy} onclick={onclose}>

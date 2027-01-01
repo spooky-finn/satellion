@@ -146,7 +146,7 @@ mod tests {
         let (topics, storage) = crate::walletconnect::new_state().restore(&stored, SPENDER, now());
         assert!(topics.is_empty() && storage.is_empty());
         wallet.walletconnect.insert(initial_scope.clone(), stored);
-        let mut entity = serde_json::to_value(WalletEntity::from_model(&wallet)).unwrap();
+        let mut entity = serde_json::to_value(WalletEntity::from_model(&wallet).unwrap()).unwrap();
         let envelope = encryptor::encrypt(
             &serde_json::to_vec(&entity).unwrap(),
             passphrase.as_bytes(),

@@ -42,8 +42,8 @@
     <div class="forget-copy">
       <p>Forget wallet</p>
       <p class="muted">
-        Remove this wallet from the device. Your funds are safe as long as you
-        have the seed phrase.
+        Before removal, restore from your recovery words and any original BIP39
+        passphrase on a trusted device. Check both BTC and ETH addresses.
       </p>
     </div>
     <button
